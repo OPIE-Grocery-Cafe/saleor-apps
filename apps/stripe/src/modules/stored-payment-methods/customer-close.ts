@@ -11,8 +11,10 @@ import { type StoredPaymentAccess, type StoredPaymentCustomerRepo } from "./cust
 
 /**
  * Closing a customer's Stripe customer when their OPIE account is purged (account deletion, D-187).
- * The sync service asks through the signed `POST /api/internal/customer-close` and holds every
- * irreversible step of the purge until this answers `closed` or `no_customer` (R-115):
+ * The sync service asks through the signed `POST /api/internal/customer-close` and keeps retrying this
+ * step on its own, while the rest of the purge goes ahead, until it answers `closed` or `no_customer`
+ * (D-239). Only the app's own mapping is read, never the Saleor user, so it still works after the
+ * purge has deleted that user:
  *
  * - `pending`: the customer has a PaymentIntent Stripe is still working on (`requires_capture`,
  *   `processing`, `requires_action`) or an open dispute. Nothing changes; sync asks again later.
@@ -91,6 +93,10 @@ export class StoredPaymentCustomerCloser {
       return { status: "pending", reason: pending };
     }
     try {
+      /*
+       * Stripe ignores idempotency keys on DELETE. A retry is safe anyway: a deleted or missing
+       * customer resolves to `no_customer`, and `remove()` deletes only the mapping to this customer.
+       */
       await stripe.customers.del(customerId, {
         idempotencyKey: `opie_${createHash("sha256")
           .update(`customer-close:${access.saleorApiUrl}:${access.appId}:${requestId}`)

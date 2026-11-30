@@ -194,4 +194,127 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(keys[0]).toBe(keys[1]);
     expect(keys[2]).not.toBe(keys[0]);
   });
+
+  describe("paging", () => {
+    /** An auto-paging list whose pages arrive one after another, as Stripe's iterator yields them. */
+    async function* pages<T>(...items: T[][]) {
+      for (const page of items) {
+        for (const item of page) yield item;
+      }
+    }
+
+    async function* failingAfter<T>(items: T[]) {
+      for (const item of items) yield item;
+      throw Object.assign(new Error("Stripe is down"), { code: "api_error" });
+    }
+
+    it("holds for a requires_capture PaymentIntent on a later page", async () => {
+      stripe.paymentIntents.list.mockReturnValue(
+        pages(
+          Array.from({ length: 100 }, () => ({ status: "succeeded" })),
+          [{ status: "canceled" }, { status: "requires_capture" }],
+        ),
+      );
+
+      await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+        status: "pending",
+        reason: "payment_in_progress",
+      });
+      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(customerRepo.remove).not.toHaveBeenCalled();
+    });
+
+    it("holds for an open dispute on a later charge", async () => {
+      stripe.charges.list.mockReturnValue(
+        pages(
+          Array.from({ length: 100 }, (_, index) => ({ id: `ch_${index}`, disputed: false })),
+          [
+            { id: "ch_won", disputed: true },
+            { id: "ch_open", disputed: true },
+          ],
+        ),
+      );
+      stripe.disputes.list.mockImplementation(({ charge }: { charge: string }) =>
+        pages(charge === "ch_open" ? [{ status: "needs_response" }] : [{ status: "won" }]),
+      );
+
+      await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+        status: "pending",
+        reason: "open_dispute",
+      });
+      expect(stripe.disputes.list).toHaveBeenCalledTimes(2);
+      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(customerRepo.remove).not.toHaveBeenCalled();
+    });
+
+    it.each(["paymentIntents", "charges", "disputes"] as const)(
+      "fails, deleting nothing, when paging %s fails partway",
+      async (list) => {
+        stripe.charges.list.mockReturnValue([{ id: "ch_1", disputed: true }]);
+        stripe[list].list.mockReturnValue(
+          failingAfter(
+            list === "charges" ? [{ id: "ch_1", disputed: false }] : [{ status: "won" }],
+          ),
+        );
+
+        await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
+        expect(stripe.customers.del).not.toHaveBeenCalled();
+        expect(customerRepo.remove).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("answers no_customer on the retry after Stripe deleted the customer but removing the mapping failed", async () => {
+    vi.mocked(customerRepo.remove).mockRejectedValueOnce(new Error("connection terminated"));
+
+    await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("connection terminated");
+    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+
+    // The mapping is still there; Stripe now reports the customer deleted.
+    stripe.customers.retrieve.mockResolvedValue({ id: "cus_123", deleted: true });
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+      status: "no_customer",
+    });
+    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).toHaveBeenCalledTimes(2);
+    expect(customerRepo.remove).toHaveBeenLastCalledWith(access, USER, "cus_123");
+  });
+
+  it("closes when the delete's response was lost and Stripe answers the retry resource_missing", async () => {
+    stripe.customers.del.mockRejectedValue(missing());
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
+  });
+
+  it.each(["succeeded", "canceled", "requires_payment_method", "requires_confirmation"])(
+    "closes with a %s PaymentIntent",
+    async (status) => {
+      stripe.paymentIntents.list.mockReturnValue([{ status }]);
+
+      await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+        status: "closed",
+      });
+      expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["won", "lost", "warning_closed"])("closes with a %s dispute", async (status) => {
+    stripe.charges.list.mockReturnValue([{ id: "ch_1", disputed: true }]);
+    stripe.disputes.list.mockReturnValue([{ status }]);
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails, changing nothing, for an installation with no Stripe configuration", async () => {
+    mockedAppConfigRepo.getRootConfig.mockResolvedValue(rootConfig());
+
+    await expect(closer.close(access, USER, REQUEST)).rejects.toThrow(
+      "The installation has no Stripe configuration",
+    );
+    expect(stripe.customers.retrieve).not.toHaveBeenCalled();
+    expect(customerRepo.remove).not.toHaveBeenCalled();
+  });
 });

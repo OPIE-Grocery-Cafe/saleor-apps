@@ -21,13 +21,53 @@ type CloseRequest = {
   request_id?: unknown;
 };
 
+class RequestTooLargeError extends Error {
+  override name = "RequestTooLargeError";
+}
+
+/** The body as text, refusing it once more than `MAX_REQUEST_BYTES` arrive, whatever Content-Length says. */
+async function readCappedText(request: Request): Promise<string> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_REQUEST_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new RequestTooLargeError();
+    }
+    chunks.push(value);
+  }
+
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** The JSON object in the text, or `{}` (every field missing) for invalid JSON or a non-object. */
+function parseCloseRequest(text: string): CloseRequest {
+  try {
+    const value: unknown = JSON.parse(text);
+
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as CloseRequest)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Account deletion: close the Saleor user's Stripe customer (`StoredPaymentCustomerCloser`). Called by
  * the sync service's purge, signed like the authorization-status lookup with the Saleor user ID in the
  * transaction ID's place: `X-Opie-Signature: v1=<HMAC-SHA256(OPIE_INTERNAL_SECRET,
  * "<timestamp>.<saleor_user_id>.<saleor_api_url>")>`. Answers 200 `{status: "closed" | "no_customer"
- * | "pending", reason?}`; 401 for a bad signature, 404 without the installation, 502 when Stripe or the
- * database fails (sync retries).
+ * | "pending", reason?}`; 400 when a field is missing, the body is not a JSON object or
+ * `saleor_api_url` is invalid; 401 for a bad signature; 404 without the installation; 413 for a body over
+ * 4 KiB; 502 when Stripe or the database fails (sync retries); 503 when the secret is not configured.
  */
 export async function POST(request: Request): Promise<Response> {
   try {
@@ -42,7 +82,17 @@ export async function POST(request: Request): Promise<Response> {
     if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
       return Response.json({ error: "Request is too large" }, { status: 413, headers: NO_STORE });
     }
-    const body = (await request.json().catch(() => ({}))) as CloseRequest;
+    let text: string;
+
+    try {
+      text = await readCappedText(request);
+    } catch (error) {
+      if (error instanceof RequestTooLargeError) {
+        return Response.json({ error: "Request is too large" }, { status: 413, headers: NO_STORE });
+      }
+      throw error;
+    }
+    const body = parseCloseRequest(text);
     const rawSaleorApiUrl = typeof body.saleor_api_url === "string" ? body.saleor_api_url : "";
     const saleorUserId = typeof body.saleor_user_id === "string" ? body.saleor_user_id : "";
     const requestId = typeof body.request_id === "string" ? body.request_id : "";
@@ -63,7 +113,12 @@ export async function POST(request: Request): Promise<Response> {
     });
     const saleorApiUrlResult = createSaleorApiUrl(rawSaleorApiUrl);
 
-    if (saleorApiUrlResult.isErr()) throw saleorApiUrlResult.error;
+    if (saleorApiUrlResult.isErr()) {
+      return Response.json(
+        { error: "saleor_api_url is invalid" },
+        { status: 400, headers: NO_STORE },
+      );
+    }
     const saleorApiUrl = saleorApiUrlResult.value;
     const authData = await saleorApp.apl.get(saleorApiUrl);
 

@@ -8,12 +8,36 @@ import { mockedSaleorApiUrl } from "@/__tests__/mocks/saleor-api-url";
 
 import { PostgresAppConfigRepo } from "./postgres-app-config-repo";
 
+const logger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }));
+
+vi.mock("@/lib/logger", () => ({ createLogger: () => logger }));
+
 const encryptor: IEncryptor = {
   encrypt: (value) => `encrypted:${value}`,
   decrypt: (value) => value.replace(/^encrypted:/, ""),
 };
 
 describe("PostgresAppConfigRepo", () => {
+  it("logs only the error's class when the root config cannot be read", async () => {
+    const failure = new TypeError("connect to postgres://user:sentinel-secret@db failed");
+    const query = vi.fn().mockRejectedValue(failure);
+    const repo = new PostgresAppConfigRepo({ query } as unknown as Pool, encryptor);
+
+    const result = await repo.getRootConfig({
+      appId: mockedSaleorAppId,
+      saleorApiUrl: mockedSaleorApiUrl,
+    });
+
+    expect(result.isErr()).toBe(true);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Failed to fetch Stripe root config from PostgreSQL",
+      {
+        error: "TypeError",
+      },
+    );
+    expect(JSON.stringify(logger.error.mock.calls)).not.toContain("sentinel-secret");
+  });
+
   it("encrypts Stripe secrets before saving configuration", async () => {
     const query = vi
       .fn()
