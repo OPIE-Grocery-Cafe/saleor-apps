@@ -43,6 +43,23 @@ export class StoredPaymentCustomerRepo {
       throw new Error("Conflicting Saleor user/Stripe customer mapping");
   }
 
+  /**
+   * Remove the user's mapping to this Stripe customer (account deletion). Only that mapping: a
+   * mapping to another customer, made after the caller read this one, stays.
+   */
+  async remove(
+    access: StoredPaymentAccess,
+    saleorUserId: string,
+    stripeCustomerId: string,
+  ): Promise<void> {
+    const installationId = await this.requireInstallation(access);
+
+    await this.pool.query(
+      "DELETE FROM stripe.stored_payment_customers WHERE installation_id = $1 AND saleor_user_id = $2 AND stripe_customer_id = $3",
+      [installationId, saleorUserId, stripeCustomerId],
+    );
+  }
+
   private async requireInstallation(access: StoredPaymentAccess): Promise<string> {
     const installationId = await findInstallationId(this.pool, "stripe", access);
 
