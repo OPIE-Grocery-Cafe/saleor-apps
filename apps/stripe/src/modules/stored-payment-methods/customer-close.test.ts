@@ -317,4 +317,68 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(stripe.customers.retrieve).not.toHaveBeenCalled();
     expect(customerRepo.remove).not.toHaveBeenCalled();
   });
+
+  describe("readiness", () => {
+    function expectNothingChanged() {
+      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(customerRepo.remove).not.toHaveBeenCalled();
+    }
+
+    it("answers clear when nothing is pending, and changes nothing", async () => {
+      stripe.paymentIntents.list.mockReturnValue([{ status: "succeeded" }]);
+      stripe.charges.list.mockReturnValue([{ id: "ch_1", disputed: true }]);
+      stripe.disputes.list.mockReturnValue([{ status: "won" }]);
+
+      await expect(closer.readiness(access, USER)).resolves.toStrictEqual({ status: "clear" });
+      expectNothingChanged();
+    });
+
+    it("answers pending while a PaymentIntent is in progress", async () => {
+      stripe.paymentIntents.list.mockReturnValue([{ status: "requires_capture" }]);
+
+      await expect(closer.readiness(access, USER)).resolves.toStrictEqual({
+        status: "pending",
+        reason: "payment_in_progress",
+      });
+      expectNothingChanged();
+    });
+
+    it("answers pending while a dispute is open", async () => {
+      stripe.charges.list.mockReturnValue([{ id: "ch_1", disputed: true }]);
+      stripe.disputes.list.mockReturnValue([{ status: "needs_response" }]);
+
+      await expect(closer.readiness(access, USER)).resolves.toStrictEqual({
+        status: "pending",
+        reason: "open_dispute",
+      });
+      expectNothingChanged();
+    });
+
+    it("answers no_customer without a mapping", async () => {
+      vi.mocked(customerRepo.get).mockResolvedValue(null);
+
+      await expect(closer.readiness(access, USER)).resolves.toStrictEqual({
+        status: "no_customer",
+      });
+      expect(stripe.customers.retrieve).not.toHaveBeenCalled();
+    });
+
+    it("answers no_customer for a customer Stripe no longer has, leaving the mapping for close", async () => {
+      stripe.customers.retrieve.mockRejectedValue(missing());
+
+      await expect(closer.readiness(access, USER)).resolves.toStrictEqual({
+        status: "no_customer",
+      });
+      expectNothingChanged();
+    });
+
+    it("fails, changing nothing, when Stripe fails", async () => {
+      stripe.paymentIntents.list.mockImplementation(() => {
+        throw Object.assign(new Error("Stripe is down"), { code: "api_error" });
+      });
+
+      await expect(closer.readiness(access, USER)).rejects.toThrow("Stripe is down");
+      expectNothingChanged();
+    });
+  });
 });

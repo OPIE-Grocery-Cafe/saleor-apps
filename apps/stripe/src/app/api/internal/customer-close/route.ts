@@ -3,6 +3,12 @@ import { createLogger } from "@/lib/logger";
 import { saleorApp } from "@/lib/saleor-app";
 import { appConfigRepoImpl } from "@/modules/app-config/repositories/app-config-repo-impl";
 import {
+  MAX_INTERNAL_BODY_BYTES,
+  parseJsonObject,
+  readCappedText,
+  RequestTooLargeError,
+} from "@/modules/internal-api/read-internal-body";
+import {
   InternalRequestError,
   verifyInternalRequest,
 } from "@/modules/internal-api/verify-internal-request";
@@ -12,53 +18,7 @@ import { StoredPaymentCustomerCloser } from "@/modules/stored-payment-methods/cu
 import { StoredPaymentCustomerRepo } from "@/modules/stored-payment-methods/customer-repo";
 
 const logger = createLogger("CustomerCloseRoute");
-const MAX_REQUEST_BYTES = 4_096;
 const NO_STORE = { "cache-control": "no-store" };
-
-type CloseRequest = {
-  saleor_api_url?: unknown;
-  saleor_user_id?: unknown;
-  request_id?: unknown;
-};
-
-class RequestTooLargeError extends Error {
-  override name = "RequestTooLargeError";
-}
-
-/** The body as text, refusing it once more than `MAX_REQUEST_BYTES` arrive, whatever Content-Length says. */
-async function readCappedText(request: Request): Promise<string> {
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-
-  for (;;) {
-    const { done, value } = await reader.read();
-
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_REQUEST_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      throw new RequestTooLargeError();
-    }
-    chunks.push(value);
-  }
-
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-/** The JSON object in the text, or `{}` (every field missing) for invalid JSON or a non-object. */
-function parseCloseRequest(text: string): CloseRequest {
-  try {
-    const value: unknown = JSON.parse(text);
-
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? (value as CloseRequest)
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 /**
  * Account deletion: close the Saleor user's Stripe customer (`StoredPaymentCustomerCloser`). Called by
@@ -79,7 +39,7 @@ export async function POST(request: Request): Promise<Response> {
     }
     const contentLength = Number(request.headers.get("content-length") ?? "0");
 
-    if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
+    if (Number.isFinite(contentLength) && contentLength > MAX_INTERNAL_BODY_BYTES) {
       return Response.json({ error: "Request is too large" }, { status: 413, headers: NO_STORE });
     }
     let text: string;
@@ -92,7 +52,7 @@ export async function POST(request: Request): Promise<Response> {
       }
       throw error;
     }
-    const body = parseCloseRequest(text);
+    const body = parseJsonObject(text);
     const rawSaleorApiUrl = typeof body.saleor_api_url === "string" ? body.saleor_api_url : "";
     const saleorUserId = typeof body.saleor_user_id === "string" ? body.saleor_user_id : "";
     const requestId = typeof body.request_id === "string" ? body.request_id : "";

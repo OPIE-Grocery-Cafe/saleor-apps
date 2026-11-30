@@ -243,6 +243,24 @@ describe("POST /api/internal/customer-close", () => {
     ["a wrong secret", signed(body, { secret: "w".repeat(32) })],
     ["a stale timestamp", signed(body, { offset: -301 })],
     [
+      "customer-close-readiness's signature",
+      (() => {
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const signature = createHmac("sha256", SECRET)
+          .update(`${timestamp}.customer-close-readiness:${USER}.${API}`)
+          .digest("hex");
+
+        return {
+          ...signed(body),
+          headers: {
+            "content-type": "application/json",
+            "x-opie-timestamp": timestamp,
+            "x-opie-signature": `v1=${signature}`,
+          },
+        };
+      })(),
+    ],
+    [
       "another user's signature",
       { ...signed(body), body: JSON.stringify({ ...body, saleor_user_id: "VXNlcjo0Mw==" }) },
     ],

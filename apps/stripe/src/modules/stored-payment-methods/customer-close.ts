@@ -23,6 +23,10 @@ import { type StoredPaymentAccess, type StoredPaymentCustomerRepo } from "./cust
  * - `no_customer`: the user has no mapping, or Stripe no longer has the customer (deleted already, or
  *   unknown to every configured account); a mapping left behind is removed. A repeated call after
  *   `closed` answers this.
+ *
+ * Before the purge's irreversible steps, the sync service asks `readiness()` through the signed
+ * `POST /api/internal/customer-close-readiness` (D-250). It reads the same holds and changes nothing:
+ * `clear`, `pending` (with the same reasons) or `no_customer`.
  */
 
 export type CustomerCloseResult =
@@ -44,6 +48,11 @@ const OPEN_DISPUTE_STATES = new Set<Stripe.Dispute.Status>([
   "needs_response",
   "under_review",
 ]);
+
+export type CustomerCloseReadiness =
+  | { status: "clear" }
+  | { status: "no_customer" }
+  | { status: "pending"; reason: "payment_in_progress" | "open_dispute" };
 
 type CreateStripe = (key: StripeRestrictedKey) => Stripe;
 
@@ -68,6 +77,22 @@ export class StoredPaymentCustomerCloser {
     this.customerRepo = deps.customerRepo;
     this.createStripe =
       deps.createStripe ?? ((key) => StripeClient.createFromRestrictedKey(key).nativeClient);
+  }
+
+  /** Whether `close()` would go ahead now. Read-only: a leftover mapping is left for `close()`. */
+  async readiness(
+    access: StoredPaymentAccess,
+    saleorUserId: string,
+  ): Promise<CustomerCloseReadiness> {
+    const customerId = await this.customerRepo.get(access, saleorUserId);
+
+    if (!customerId) return { status: "no_customer" };
+    const stripe = await this.accountHolding(access, customerId);
+
+    if (!stripe) return { status: "no_customer" };
+    const pending = await this.pendingReason(stripe, customerId);
+
+    return pending ? { status: "pending", reason: pending } : { status: "clear" };
   }
 
   async close(
