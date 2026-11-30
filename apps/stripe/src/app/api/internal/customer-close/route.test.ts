@@ -7,6 +7,7 @@ import { testApiHandler } from "next-test-api-route-handler";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppConfigRepoError } from "@/modules/app-config/repositories/app-config-repo";
+import type * as VerifyInternalRequestModule from "@/modules/internal-api/verify-internal-request";
 
 import * as handlers from "./route";
 
@@ -28,9 +29,9 @@ vi.mock("@/lib/env", async () => {
 });
 vi.mock("@/lib/logger", () => ({ createLogger: () => mocks.logger }));
 vi.mock("@/modules/internal-api/verify-internal-request", async () => {
-  const originalModule = await vi.importActual<
-    typeof import("@/modules/internal-api/verify-internal-request")
-  >("@/modules/internal-api/verify-internal-request");
+  const originalModule = await vi.importActual<typeof VerifyInternalRequestModule>(
+    "@/modules/internal-api/verify-internal-request",
+  );
 
   mocks.actualVerify = originalModule.verifyInternalRequest as typeof mocks.actualVerify;
 
