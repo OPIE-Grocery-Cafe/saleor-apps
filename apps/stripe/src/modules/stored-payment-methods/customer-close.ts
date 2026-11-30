@@ -21,8 +21,8 @@ import { type StoredPaymentAccess, type StoredPaymentCustomerRepo } from "./cust
  * - `closed`: Stripe deleted the customer (`DELETE /v1/customers/{id}`, which also detaches its saved
  *   cards) and the user's mapping is removed.
  * - `no_customer`: the user has no mapping, or Stripe no longer has the customer (deleted already, or
- *   unknown to every configured account); a mapping left behind is removed. A repeated call after
- *   `closed` answers this.
+ *   unknown to every configured account, or reported missing at deletion); a mapping left behind is
+ *   removed. A repeated call after `closed` answers this.
  *
  * Before the purge's irreversible steps, the sync service asks `readiness()` through the signed
  * `POST /api/internal/customer-close-readiness` (D-250). It reads the same holds and changes nothing:
@@ -120,7 +120,9 @@ export class StoredPaymentCustomerCloser {
     try {
       /*
        * Stripe ignores idempotency keys on DELETE. A retry is safe anyway: a deleted or missing
-       * customer resolves to `no_customer`, and `remove()` deletes only the mapping to this customer.
+       * customer resolves to `no_customer`, also when Stripe reports it missing at this DELETE
+       * (deleted by another call since the checks, or a lost response), and `remove()` deletes only
+       * the mapping to this customer.
        */
       await stripe.customers.del(customerId, {
         idempotencyKey: `opie_${createHash("sha256")
@@ -128,8 +130,14 @@ export class StoredPaymentCustomerCloser {
           .digest("hex")}`,
       });
     } catch (error) {
-      // Deleted meanwhile (another call): the outcome is the same.
       if (!isMissing(error)) throw error;
+      await this.customerRepo.remove(access, saleorUserId, customerId);
+      this.logger.info("Stripe customer was already gone at deletion", {
+        status: "no_customer",
+        error: error instanceof Error ? error.name : "UnknownError",
+      });
+
+      return { status: "no_customer" };
     }
     await this.customerRepo.remove(access, saleorUserId, customerId);
     this.logger.info("Stripe customer closed for account deletion");

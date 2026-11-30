@@ -169,11 +169,31 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
-  it("closes when the customer was deleted between the checks and the delete", async () => {
+  it("answers no_customer when the customer was deleted between the checks and the delete", async () => {
     stripe.customers.del.mockRejectedValue(missing());
 
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+      status: "no_customer",
+    });
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
+  });
+
+  it("answers closed after a successful delete, removing the mapping once", async () => {
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
-    expect(customerRepo.remove).toHaveBeenCalled();
+    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
+  });
+
+  it("fails, keeping the mapping, when the delete fails for another reason", async () => {
+    stripe.customers.del.mockRejectedValue(
+      Object.assign(new Error("Stripe is down"), { type: "StripeAPIError", code: "api_error" }),
+    );
+
+    await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
+    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).not.toHaveBeenCalled();
   });
 
   it("fails, keeping the mapping, when Stripe fails", async () => {
@@ -281,10 +301,13 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(customerRepo.remove).toHaveBeenLastCalledWith(access, USER, "cus_123");
   });
 
-  it("closes when the delete's response was lost and Stripe answers the retry resource_missing", async () => {
+  it("answers no_customer when the delete's response was lost and Stripe answers the retry resource_missing", async () => {
     stripe.customers.del.mockRejectedValue(missing());
 
-    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+      status: "no_customer",
+    });
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
     expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
