@@ -20,9 +20,8 @@ export const StripeRestrictedKeySchema = z
     const expected = value.startsWith("rk_test_") || value.startsWith("rk_live_");
 
     if (!expected) {
-      captureMessage("Received unexpected Stripe PK format", (scope) => {
+      captureMessage("Received unexpected Stripe restricted key format", (scope) => {
         scope.setLevel("warning");
-        scope.setExtra("first8letters", value.slice(0, 8));
 
         return scope;
       });

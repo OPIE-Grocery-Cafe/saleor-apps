@@ -1,6 +1,6 @@
 import type { IEncryptor } from "@saleor/apps-shared/encryptor";
 import type { Pool } from "pg";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { mockedSaleorAppId } from "@/__tests__/mocks/constants";
 import { mockedStripeConfig } from "@/__tests__/mocks/mock-stripe-config";
@@ -11,6 +11,7 @@ import { PostgresAppConfigRepo } from "./postgres-app-config-repo";
 const logger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }));
 
 vi.mock("@/lib/logger", () => ({ createLogger: () => logger }));
+vi.mock("@sentry/nextjs", () => ({ captureMessage: vi.fn() }));
 
 const encryptor: IEncryptor = {
   encrypt: (value) => `encrypted:${value}`,
@@ -36,6 +37,91 @@ describe("PostgresAppConfigRepo", () => {
       },
     );
     expect(JSON.stringify(logger.error.mock.calls)).not.toContain("sentinel-secret");
+  });
+
+  describe("with malformed stored credentials", () => {
+    const SENTINEL = "SENTINELabcd1234";
+
+    beforeEach(() => {
+      // The unit setup imports the key validators first; reload them so they use the Sentry mock.
+      vi.resetModules();
+    });
+
+    it("fails without sending any part of the credentials to the logger or Sentry", async () => {
+      const captureMessage = vi.mocked((await import("@sentry/nextjs")).captureMessage);
+      const { AppConfigRepoError } = await import(
+        "@/modules/app-config/repositories/app-config-repo"
+      );
+      const { PostgresAppConfigRepo: Repo } = await import("./postgres-app-config-repo");
+      const query = vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [{ id: "installation-id" }] })
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              configuration_id: "config-id",
+              name: "config-name",
+              publishable_key: "pk_test_synthetic",
+              restricted_key_ciphertext: `encrypted:${SENTINEL}_restricted`,
+              stripe_webhook_id: "wh_synthetic",
+              webhook_secret_ciphertext: `encrypted:${SENTINEL}_webhook`,
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ rows: [] });
+      const repo = new Repo({ query } as unknown as Pool, encryptor);
+
+      const result = await repo.getRootConfig({
+        appId: mockedSaleorAppId,
+        saleorApiUrl: mockedSaleorApiUrl,
+      });
+
+      expect(result._unsafeUnwrapErr()).toBeInstanceOf(AppConfigRepoError.FailureFetchingConfig);
+      expect(logger.error).toHaveBeenCalledWith(
+        "Failed to fetch Stripe root config from PostgreSQL",
+        { error: expect.any(String) },
+      );
+      expect(captureMessage.mock.calls.map(([message]) => message)).toStrictEqual([
+        "Received unexpected Stripe restricted key format",
+        "Received unexpected Stripe Webhook Secret format",
+      ]);
+
+      const scopeCalls: unknown[][] = [];
+      const scope = new Proxy(
+        {},
+        {
+          get:
+            (_target, method) =>
+            (...args: unknown[]) => {
+              scopeCalls.push([method, ...args]);
+
+              return scope;
+            },
+        },
+      );
+
+      for (const [, callback] of captureMessage.mock.calls) {
+        if (typeof callback === "function") callback(scope as never);
+      }
+
+      expect(scopeCalls).toStrictEqual([
+        ["setLevel", "warning"],
+        ["setLevel", "warning"],
+      ]);
+
+      const recorded = JSON.stringify([
+        logger.error.mock.calls,
+        logger.warn.mock.calls,
+        logger.info.mock.calls,
+        logger.debug.mock.calls,
+        captureMessage.mock.calls,
+        scopeCalls,
+      ]);
+
+      for (let length = 4; length <= SENTINEL.length; length++) {
+        expect(recorded).not.toContain(SENTINEL.slice(0, length));
+      }
+    });
   });
 
   it("encrypts Stripe secrets before saving configuration", async () => {

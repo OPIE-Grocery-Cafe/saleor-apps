@@ -301,8 +301,9 @@ describe("POST /api/internal/customer-close", () => {
     ],
     [
       "a root config failure",
+      // As getRootConfig fails on a malformed stored key: the cause carries the stored value.
       new AppConfigRepoError.FailureFetchingConfig("Root config failed: sentinel", {
-        cause: new Error("password sentinel"),
+        cause: new Error("Invalid restricted key sentinel_not_a_key"),
       }),
     ],
   ])("answers 502 for %s, logging only the error's class", async (_name, error) => {
@@ -314,7 +315,10 @@ describe("POST /api/internal/customer-close", () => {
 
         expect(response.status).toBe(502);
         expect(response.headers.get("cache-control")).toBe("no-store");
-        await expect(response.json()).resolves.toStrictEqual({ error: "Customer close failed" });
+        const text = await response.text();
+
+        expect(JSON.parse(text)).toStrictEqual({ error: "Customer close failed" });
+        expect(text).not.toContain("sentinel");
       },
     });
     expect(mocks.logger.warn).toHaveBeenCalledWith("Customer close failed", { error: error.name });
