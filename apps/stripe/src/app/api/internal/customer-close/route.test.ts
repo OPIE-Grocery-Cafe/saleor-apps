@@ -307,7 +307,7 @@ describe("POST /api/internal/customer-close", () => {
   it.each([
     [
       "a Stripe error",
-      Object.assign(new Error("No such customer: 'cus_sentinel'"), {
+      Object.assign(new Error("No such customer: 'cus_123' (sentinel)"), {
         name: "StripeInvalidRequestError",
         code: "resource_missing_sentinel",
       }),

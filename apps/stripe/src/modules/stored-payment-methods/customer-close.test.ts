@@ -52,10 +52,8 @@ describe("StoredPaymentCustomerCloser", () => {
 
   beforeEach(() => {
     stripe = fakeStripe();
-    accounts = { rk_test_primary: stripe };
-    mockedAppConfigRepo.getRootConfig.mockResolvedValue(
-      rootConfig("rk_test_primary", "rk_test_primary"),
-    );
+    accounts = { "primary-key": stripe };
+    mockedAppConfigRepo.getRootConfig.mockResolvedValue(rootConfig("primary-key", "primary-key"));
     vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     vi.spyOn(customerRepo, "remove").mockResolvedValue();
     stripe.customers.retrieve.mockResolvedValue({ id: "cus_123", object: "customer" });
@@ -147,10 +145,8 @@ describe("StoredPaymentCustomerCloser", () => {
   it("finds the customer in whichever configured account holds it", async () => {
     const other = fakeStripe();
 
-    accounts.rk_test_other = other;
-    mockedAppConfigRepo.getRootConfig.mockResolvedValue(
-      rootConfig("rk_test_primary", "rk_test_other"),
-    );
+    accounts["other-key"] = other;
+    mockedAppConfigRepo.getRootConfig.mockResolvedValue(rootConfig("primary-key", "other-key"));
     stripe.customers.retrieve.mockRejectedValue(missing());
     other.customers.retrieve.mockResolvedValue({ id: "cus_123", object: "customer" });
     other.customers.del.mockResolvedValue({ id: "cus_123", deleted: true });
