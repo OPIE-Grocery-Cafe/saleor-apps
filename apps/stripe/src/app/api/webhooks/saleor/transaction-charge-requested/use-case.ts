@@ -114,6 +114,47 @@ export class TransactionChargeRequestedUseCase {
 
     const paymentIntentIdResult = createStripePaymentIntentId(transaction.pspReference);
 
+    const requestedAmountResult = StripeMoney.createFromSaleorAmount({
+      amount: event.action.amount,
+      currency: event.action.currency,
+    });
+
+    if (requestedAmountResult.isErr()) {
+      return err(
+        new BrokenAppResponse(appContextContainer.getContextValue(), requestedAmountResult.error),
+      );
+    }
+    const amountToCapture = requestedAmountResult.value.amount;
+
+    /*
+     * Stripe rejects USD captures under $0.50. Refuse them here, before any Stripe call;
+     * OPIE settles these small amounts through sync finalization instead.
+     */
+    if (
+      event.action.currency.toUpperCase() === "USD" &&
+      amountToCapture > 0 &&
+      amountToCapture < 50
+    ) {
+      const error = new StripeInvalidRequestError(
+        "Stripe's minimum charge is $0.50. OPIE absorbs smaller amounts through sync finalization; do not capture this from the Dashboard.",
+        {
+          props: {
+            stripeCode: "amount_below_minimum",
+            stripeParam: "amount_to_capture",
+          },
+        },
+      );
+
+      return ok(
+        new TransactionChargeRequestedUseCaseResponses.Failure({
+          transactionResult: new ChargeFailureResult(),
+          stripePaymentIntentId: paymentIntentIdResult,
+          error,
+          appContext: appContextContainer.getContextValue(),
+        }),
+      );
+    }
+
     const paymentIntentResult = await stripePaymentIntentsApi.getPaymentIntent({
       id: paymentIntentIdResult,
     });
@@ -150,17 +191,6 @@ export class TransactionChargeRequestedUseCase {
         }),
       );
     }
-    const requestedAmountResult = StripeMoney.createFromSaleorAmount({
-      amount: event.action.amount,
-      currency: event.action.currency,
-    });
-
-    if (requestedAmountResult.isErr()) {
-      return err(
-        new BrokenAppResponse(appContextContainer.getContextValue(), requestedAmountResult.error),
-      );
-    }
-    const amountToCapture = requestedAmountResult.value.amount;
 
     if (amountToCapture > paymentIntentResult.value.amount_capturable) {
       const error = new StripeInvalidRequestError(
