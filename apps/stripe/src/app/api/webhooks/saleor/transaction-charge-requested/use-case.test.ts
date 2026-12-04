@@ -139,6 +139,86 @@ describe("TransactionChargeRequestedUseCase", () => {
     expect(capture).not.toHaveBeenCalled();
   });
 
+  it("refuses a USD charge under $0.50 without calling Stripe", async () => {
+    const getPaymentIntent = vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent");
+    const capture = vi.spyOn(mockedStripePaymentIntentsApi, "capturePaymentIntent");
+
+    getPaymentIntent.mockClear();
+    capture.mockClear();
+
+    const uc = new TransactionChargeRequestedUseCase({
+      appConfigRepo: mockedAppConfigRepo,
+      stripePaymentIntentsApiFactory,
+    });
+
+    const result = await uc.execute({
+      saleorApiUrl: mockedSaleorApiUrl,
+      appId: mockedSaleorAppId,
+      event: {
+        ...getMockedTransactionChargeRequestedEvent(),
+        action: { amount: 0.49, currency: "usd" },
+      },
+      problemReporter: mockStripeProblemReporter,
+    });
+
+    const response = result._unsafeUnwrap();
+
+    expect(response).toBeInstanceOf(TransactionChargeRequestedUseCaseResponses.Failure);
+    expect(response.transactionResult).toBeInstanceOf(ChargeFailureResult);
+    expect(
+      (response as InstanceType<typeof TransactionChargeRequestedUseCaseResponses.Failure>).error,
+    ).toMatchObject({
+      stripeCode: "amount_below_minimum",
+      stripeParam: "amount_to_capture",
+    });
+    expect(getPaymentIntent).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { amount: 0.5, amountToCapture: 50 },
+    { amount: 6.58, amountToCapture: 658 },
+  ])(
+    "captures a USD charge of $amount as exactly $amountToCapture minor units",
+    async ({ amount, amountToCapture }) => {
+      const capture = vi
+        .spyOn(mockedStripePaymentIntentsApi, "capturePaymentIntent")
+        .mockImplementationOnce(async () =>
+          ok({
+            amount: amountToCapture,
+            currency: "usd",
+            id: mockedStripePaymentIntentId.toString(),
+            status: "succeeded",
+          } as Stripe.PaymentIntent),
+        );
+
+      capture.mockClear();
+
+      const uc = new TransactionChargeRequestedUseCase({
+        appConfigRepo: mockedAppConfigRepo,
+        stripePaymentIntentsApiFactory,
+      });
+
+      const result = await uc.execute({
+        saleorApiUrl: mockedSaleorApiUrl,
+        appId: mockedSaleorAppId,
+        event: {
+          ...getMockedTransactionChargeRequestedEvent(),
+          action: { amount, currency: "USD" },
+        },
+        problemReporter: mockStripeProblemReporter,
+      });
+
+      expect(result._unsafeUnwrap()).toBeInstanceOf(
+        TransactionChargeRequestedUseCaseResponses.Success,
+      );
+      expect(capture).toHaveBeenCalledExactlyOnceWith({
+        id: mockedStripePaymentIntentId,
+        amountToCapture,
+      });
+    },
+  );
+
   it("Returns 'MissingConfigErrorResponse' if config not found for specified channel", async () => {
     const spy = vi
       .spyOn(mockedAppConfigRepo, "getStripeConfig")
