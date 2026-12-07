@@ -68,7 +68,10 @@ export class PostgresAppConfigRepo implements AppConfigRepo {
         ),
       );
     } catch (error) {
-      this.logger.error("Failed to fetch Stripe root config from PostgreSQL", { cause: error });
+      // The error's class only: a database error's message can carry connection details.
+      this.logger.error("Failed to fetch Stripe root config from PostgreSQL", {
+        error: error instanceof Error ? error.name : "UnknownError",
+      });
 
       return err(
         new AppConfigRepoError.FailureFetchingConfig("Error fetching RootConfig from PostgreSQL", {

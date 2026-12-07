@@ -20,7 +20,6 @@ export const StripeWebhookSecretSchema = z
     if (!v.startsWith("whsec_")) {
       captureMessage("Received unexpected Stripe Webhook Secret format", (scope) => {
         scope.setLevel("warning");
-        scope.setExtra("first4letters", v.slice(0, 4));
 
         return scope;
       });
