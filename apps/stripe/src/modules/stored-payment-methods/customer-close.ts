@@ -18,10 +18,12 @@ import { type StoredPaymentAccess, type StoredPaymentCustomerRepo } from "./cust
  *
  * - `pending`: the customer has a PaymentIntent Stripe is still working on (`requires_capture`,
  *   `processing`, `requires_action`) or an open dispute. Nothing changes; sync asks again later.
- * - `closed`: Stripe deleted the customer (`DELETE /v1/customers/{id}`, which also detaches its saved
- *   cards) and the user's mapping is removed.
- * - `no_customer`: the user has no mapping, or Stripe no longer has the customer (deleted already, or
- *   unknown to every configured account, or reported missing at deletion); a mapping left behind is
+ * - `closed`: every payment method saved on the customer is detached, so nothing left on file can be
+ *   charged, and the user's mapping is removed. The Stripe customer itself is kept, with its payments,
+ *   refunds and disputes, just as OPIE's back office keeps the contact (decided 8 December 2026,
+ *   OPI-415): deleting it would only lose that history.
+ * - `no_customer`: the user has no mapping, or Stripe no longer has the customer (deleted by an
+ *   earlier version of this close, or unknown to every configured account); a mapping left behind is
  *   removed. A repeated call after `closed` answers this.
  *
  * Before the purge's irreversible steps, the sync service asks `readiness()` through the signed
@@ -117,32 +119,60 @@ export class StoredPaymentCustomerCloser {
 
       return { status: "pending", reason: pending };
     }
-    try {
-      /*
-       * Stripe ignores idempotency keys on DELETE. A retry is safe anyway: a deleted or missing
-       * customer resolves to `no_customer`, also when Stripe reports it missing at this DELETE
-       * (deleted by another call since the checks, or a lost response), and `remove()` deletes only
-       * the mapping to this customer.
-       */
-      await stripe.customers.del(customerId, {
-        idempotencyKey: `opie_${createHash("sha256")
-          .update(`customer-close:${access.saleorApiUrl}:${access.appId}:${requestId}`)
-          .digest("hex")}`,
-      });
-    } catch (error) {
-      if (!isMissing(error)) throw error;
-      await this.customerRepo.remove(access, saleorUserId, customerId);
-      this.logger.info("Stripe customer was already gone at deletion", {
-        status: "no_customer",
-        error: error instanceof Error ? error.name : "UnknownError",
-      });
+    const detached = await this.detachSavedPaymentMethods(
+      stripe,
+      customerId,
+      `customer-close:${access.saleorApiUrl}:${access.appId}:${requestId}`,
+    );
 
-      return { status: "no_customer" };
-    }
     await this.customerRepo.remove(access, saleorUserId, customerId);
-    this.logger.info("Stripe customer closed for account deletion");
+    this.logger.info("Saved payment methods removed for account deletion; Stripe customer kept", {
+      detached,
+    });
 
     return { status: "closed" };
+  }
+
+  /**
+   * Detaches every payment method saved on the customer and answers how many there were. Each detach
+   * is keyed by the request (`keyBase`) and the method, and a retry after a lost answer or a partial
+   * failure starts again from what is still attached.
+   */
+  private async detachSavedPaymentMethods(
+    stripe: Stripe,
+    customerId: string,
+    keyBase: string,
+  ): Promise<number> {
+    // Collected before any detach: a detached method would no longer anchor the next page's cursor.
+    const ids: string[] = [];
+
+    for await (const method of stripe.customers.listPaymentMethods(customerId, { limit: 100 })) {
+      ids.push(method.id);
+    }
+    for (const id of ids) {
+      try {
+        await stripe.paymentMethods.detach(id, undefined, {
+          idempotencyKey: `opie_${createHash("sha256").update(`${keyBase}:${id}`).digest("hex")}`,
+        });
+      } catch (error) {
+        // Another call may have detached it since the list: that is the outcome this step wants.
+        if (await this.stillAttached(stripe, id, customerId)) throw error;
+      }
+    }
+
+    return ids.length;
+  }
+
+  private async stillAttached(stripe: Stripe, id: string, customerId: string): Promise<boolean> {
+    try {
+      const method = await stripe.paymentMethods.retrieve(id);
+      const owner = typeof method.customer === "string" ? method.customer : method.customer?.id;
+
+      return owner === customerId;
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
   }
 
   /**
