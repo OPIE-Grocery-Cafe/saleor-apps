@@ -145,7 +145,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe("CHARGE_SUCCESS");
@@ -165,6 +165,94 @@ describe("StripePaymentIntentHandler", () => {
           });
         },
       );
+
+      it("reports what Stripe released after a capture below the authorization, after the charge", async () => {
+        const mockTransactionRecorder = new MockedTransactionRecorder();
+
+        mockTransactionRecorder.transactions = {
+          [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+            resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          }),
+        };
+        vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
+          async () => ok({ payment_method: mockedStripeCardPaymentMethod }),
+        );
+
+        // OPI-415: authorized 17.78 at checkout, captured 17.03 after picking.
+        const event = getMockedPaymentIntentSucceededEvent();
+
+        event.data.object.currency = "usd";
+        event.data.object.amount = 1778;
+        event.data.object.amount_received = 1703;
+        event.data.object.amount_capturable = 0;
+
+        const result = await new StripePaymentIntentHandler().processPaymentIntentEvent({
+          event,
+          transactionRecorder: mockTransactionRecorder,
+          appId: "appId",
+          saleorApiUrl: mockedSaleorApiUrl,
+          stripeEnv: "LIVE",
+          stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+        });
+
+        const [charge, released, ...rest] = result
+          ._unsafeUnwrap()
+          .map((report) => report.resolveEventReportVariables());
+
+        expect(rest).toStrictEqual([]);
+        expect(charge).toStrictEqual(
+          expect.objectContaining({
+            type: "CHARGE_SUCCESS",
+            amount: expect.objectContaining({ amount: 17.03, currency: "USD" }),
+          }),
+        );
+        expect(released).toStrictEqual(
+          expect.objectContaining({
+            type: "CANCEL_SUCCESS",
+            amount: expect.objectContaining({ amount: 0.75, currency: "USD" }),
+            // The same PaymentIntent, so a redelivery is one Saleor already has.
+            pspReference: event.data.object.id,
+            time: charge.time,
+            transactionId: charge.transactionId,
+            // The captured part keeps the actions the charge gave it (a refund).
+            actions: null,
+            saleorPaymentMethodDetailsInput: null,
+          }),
+        );
+      });
+
+      it("reports only the charge when Stripe captured the whole authorization", async () => {
+        const mockTransactionRecorder = new MockedTransactionRecorder();
+
+        mockTransactionRecorder.transactions = {
+          [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+            resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          }),
+        };
+        vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
+          async () => ok({ payment_method: mockedStripeCardPaymentMethod }),
+        );
+
+        const event = getMockedPaymentIntentSucceededEvent();
+
+        event.data.object.currency = "usd";
+        event.data.object.amount = 1703;
+        event.data.object.amount_received = 1703;
+        event.data.object.amount_capturable = 0;
+
+        const result = await new StripePaymentIntentHandler().processPaymentIntentEvent({
+          event,
+          transactionRecorder: mockTransactionRecorder,
+          appId: "appId",
+          saleorApiUrl: mockedSaleorApiUrl,
+          stripeEnv: "LIVE",
+          stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+        });
+
+        expect(
+          result._unsafeUnwrap().map((report) => report.resolveEventReportVariables().type),
+        ).toStrictEqual(["CHARGE_SUCCESS"]);
+      });
     });
 
     describe("type: payment_intent.processing", () => {
@@ -212,7 +300,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe(expectedType);
@@ -277,7 +365,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe(expectedType);
@@ -336,7 +424,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe(expectedType);
@@ -396,7 +484,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe(expectedType);
@@ -456,7 +544,7 @@ describe("StripePaymentIntentHandler", () => {
           });
 
           const { type, amount, pspReference, time, saleorPaymentMethodDetailsInput } = result
-            ._unsafeUnwrap()
+            ._unsafeUnwrap()[0]
             .resolveEventReportVariables();
 
           expect(type).toBe(expectedType);
