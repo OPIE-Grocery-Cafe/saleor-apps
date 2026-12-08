@@ -1,6 +1,7 @@
 import { ObservabilityAttributes } from "@saleor/apps-otel/src/observability-attributes";
 import { err, ok, type Result } from "neverthrow";
 import { after } from "next/server";
+import type Stripe from "stripe";
 
 import {
   AppIsNotConfiguredResponse,
@@ -20,10 +21,20 @@ import {
   getChannelIdFromRequestedEventPayload,
   getTransactionFromRequestedEventPayload,
 } from "@/modules/saleor/transaction-requested-event-helpers";
-import { mapStripeErrorToApiError } from "@/modules/stripe/stripe-api-error";
-import { createStripePaymentIntentId } from "@/modules/stripe/stripe-payment-intent-id";
+import {
+  mapStripeErrorToApiError,
+  type StripeApiError,
+  StripeInvalidRequestError,
+} from "@/modules/stripe/stripe-api-error";
+import {
+  createStripePaymentIntentId,
+  type StripePaymentIntentId,
+} from "@/modules/stripe/stripe-payment-intent-id";
 import { createTimestampFromPaymentIntent } from "@/modules/stripe/stripe-timestamps";
-import { type IStripePaymentIntentsApiFactory } from "@/modules/stripe/types";
+import {
+  type IStripePaymentIntentsApi,
+  type IStripePaymentIntentsApiFactory,
+} from "@/modules/stripe/types";
 import {
   CancelFailureResult,
   CancelSuccessResult,
@@ -120,6 +131,32 @@ export class TransactionCancelationRequestedUseCase {
     if (cancelPaymentIntentResult.isErr()) {
       const error = mapStripeErrorToApiError(cancelPaymentIntentResult.error);
 
+      const alreadyCanceledPaymentIntent = await this.getAlreadyCanceledPaymentIntent({
+        error,
+        stripePaymentIntentId,
+        stripePaymentIntentsApi,
+      });
+
+      if (alreadyCanceledPaymentIntent) {
+        this.logger.info("Payment intent was already canceled in Stripe", {
+          cancellationReason: alreadyCanceledPaymentIntent.cancellation_reason,
+        });
+
+        return this.success({
+          paymentIntent: alreadyCanceledPaymentIntent,
+          stripePaymentIntentId,
+          transactionResult: new CancelSuccessResult(
+            "Payment intent was already cancelled in Stripe",
+          ),
+          /*
+           * Sent without a time, so a new event is dated when Saleor records it. Saleor counts a
+           * CANCEL_SUCCESS only when it is newer than every CANCEL_FAILURE of the same
+           * pspReference, and canceled_at can be older than one an earlier refusal left.
+           */
+          timestamp: null,
+        });
+      }
+
       const config = {
         id: stripeConfigForThisChannel.value.id,
         name: stripeConfigForThisChannel.value.name,
@@ -141,9 +178,58 @@ export class TransactionCancelationRequestedUseCase {
       );
     }
 
-    const saleorMoneyResult = resolveSaleorMoneyFromStripePaymentIntent(
-      cancelPaymentIntentResult.value,
-    );
+    return this.success({
+      paymentIntent: cancelPaymentIntentResult.value,
+      stripePaymentIntentId,
+      transactionResult: new CancelSuccessResult(),
+      timestamp: createTimestampFromPaymentIntent(cancelPaymentIntentResult.value),
+    });
+  }
+
+  /**
+   * The PaymentIntent, when Stripe refused to cancel it because it is already canceled. Stripe
+   * cancels an authorization nobody captured once it expires (7 days for cards) and the app reports
+   * that from the payment_intent.canceled webhook. A CANCEL_FAILURE answer here would hide that
+   * CANCEL_SUCCESS (Saleor takes a newer CANCEL_FAILURE of the same pspReference over it) and
+   * Saleor would show the whole amount as authorized again.
+   *
+   * Null for any other refusal, or when the PaymentIntent cannot be read: the request then fails
+   * as Stripe answered it.
+   */
+  private async getAlreadyCanceledPaymentIntent(args: {
+    error: StripeApiError;
+    stripePaymentIntentId: StripePaymentIntentId;
+    stripePaymentIntentsApi: IStripePaymentIntentsApi;
+  }): Promise<Stripe.PaymentIntent | null> {
+    if (
+      !(args.error instanceof StripeInvalidRequestError) ||
+      args.error.stripeCode !== "payment_intent_unexpected_state"
+    ) {
+      return null;
+    }
+
+    const paymentIntentResult = await args.stripePaymentIntentsApi.getPaymentIntent({
+      id: args.stripePaymentIntentId,
+    });
+
+    if (paymentIntentResult.isErr()) {
+      this.logger.warn("Failed to read the payment intent Stripe refused to cancel", {
+        error: mapStripeErrorToApiError(paymentIntentResult.error),
+      });
+
+      return null;
+    }
+
+    return paymentIntentResult.value.status === "canceled" ? paymentIntentResult.value : null;
+  }
+
+  private success(args: {
+    paymentIntent: Stripe.PaymentIntent;
+    stripePaymentIntentId: StripePaymentIntentId;
+    transactionResult: CancelSuccessResult;
+    timestamp: Date | null;
+  }): UseCaseExecuteResult {
+    const saleorMoneyResult = resolveSaleorMoneyFromStripePaymentIntent(args.paymentIntent);
 
     if (saleorMoneyResult.isErr()) {
       this.logger.error("Failed to create Saleor money", {
@@ -158,9 +244,9 @@ export class TransactionCancelationRequestedUseCase {
     return ok(
       new TransactionCancelationRequestedUseCaseResponses.Success({
         saleorMoney: saleorMoneyResult.value,
-        stripePaymentIntentId,
-        transactionResult: new CancelSuccessResult(),
-        timestamp: createTimestampFromPaymentIntent(cancelPaymentIntentResult.value),
+        stripePaymentIntentId: args.stripePaymentIntentId,
+        transactionResult: args.transactionResult,
+        timestamp: args.timestamp,
         appContext: appContextContainer.getContextValue(),
       }),
     );

@@ -1,5 +1,5 @@
 import { type APL } from "@saleor/app-sdk/APL";
-import { ok } from "neverthrow";
+import { err, ok } from "neverthrow";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { mockedAppConfigRepo } from "@/__tests__/mocks/app-config-repo";
@@ -29,6 +29,7 @@ import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-fl
 import { createSaleorTransactionFlow } from "@/modules/saleor/saleor-transaction-flow";
 import {
   type ITransactionEventReporter,
+  TransactionEventReporterErrors,
   type TransactionEventReportResultResult,
 } from "@/modules/saleor/transaction-event-reporter";
 import { createStripePaymentIntentId } from "@/modules/stripe/stripe-payment-intent-id";
@@ -39,6 +40,10 @@ import {
 } from "@/modules/stripe/types";
 import { RecordedTransaction } from "@/modules/transactions-recording/domain/recorded-transaction";
 
+import {
+  StripeWebhookSeverErrorResponse,
+  StripeWebhookSuccessResponse,
+} from "./stripe-webhook-responses";
 import { StripeWebhookUseCase } from "./use-case";
 import { WebhookParams } from "./webhook-params";
 
@@ -264,6 +269,80 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
       }
     `,
     );
+  });
+
+  describe("captured below the authorization (OPI-415)", () => {
+    const capturedBelowAuthorization = () => {
+      const event = getMockedPaymentIntentSucceededEvent();
+      const stripePiId = createStripePaymentIntentId(event.data.object.id);
+
+      event.data.object.currency = "usd";
+      event.data.object.amount = 1778;
+      event.data.object.amount_received = 1703;
+      event.data.object.amount_capturable = 0;
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+      mockTransactionRecorder.transactions = {
+        [stripePiId]: new RecordedTransaction({
+          saleorTransactionId: mockedSaleorTransactionId,
+          stripePaymentIntentId: stripePiId,
+          saleorTransactionFlow: createSaleorTransactionFlow("AUTHORIZATION"),
+          resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          selectedPaymentMethod: "card",
+          saleorSchemaVersion: mockedSaleorSchemaVersionSupportingPaymentMethodDetails,
+        }),
+      };
+    };
+    const reported = () =>
+      vi
+        .mocked(mockEventReporter.reportTransactionEvent)
+        .mock.calls.map(([input]) => [input.type, input.amount.amount]);
+
+    beforeEach(() => {
+      mockEventReporter.reportTransactionEvent.mockReset();
+    });
+
+    it("reports what Stripe released even when Saleor already has the charge from the capture", async () => {
+      capturedBelowAuthorization();
+      // The charge request's answer already gave Saleor the CHARGE_SUCCESS.
+      mockEventReporter.reportTransactionEvent
+        .mockImplementationOnce(async () =>
+          err(new TransactionEventReporterErrors.AlreadyReportedError("Event already reported")),
+        )
+        .mockImplementationOnce(async () => ok({ createdEventId: "RELEASE_EVENT_ID" }));
+
+      const result = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+      expect(reported()).toStrictEqual([
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+      ]);
+    });
+
+    it("answers 500 when the release can't be reported, so Stripe sends the event again", async () => {
+      capturedBelowAuthorization();
+      mockEventReporter.reportTransactionEvent
+        .mockImplementationOnce(async () => ok({ createdEventId: "CHARGE_EVENT_ID" }))
+        .mockImplementationOnce(async () =>
+          err(new TransactionEventReporterErrors.ServerError("Saleor is down")),
+        );
+
+      const result = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
+      expect(reported()).toStrictEqual([
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+      ]);
+    });
   });
 });
 

@@ -18,6 +18,7 @@
     "migrate": "pnpm tsx --env-file-if-exists=.env ./scripts/run-webhooks-migration.ts",
     "migrate:dry-run": "pnpm tsx --env-file-if-exists=.env ./scripts/run-webhooks-migration.ts --dry-run",
     "migrate:postgres": "pnpm tsx --env-file-if-exists=.env ./scripts/migrate-postgres.ts",
+    "report-released-authorizations": "pnpm tsx --env-file-if-exists=.env --tsconfig scripts/tsconfig.node-scripts.json ./scripts/report-released-authorizations.ts",
     "rotate-secret-key": "pnpm tsx --env-file-if-exists=.env ./scripts/rotate-secret-key.ts",
     "rotate-secret-key:dry-run": "pnpm tsx --env-file-if-exists=.env ./scripts/rotate-secret-key.ts --dry-run",
     "start": "next start",
