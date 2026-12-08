@@ -8,7 +8,10 @@ import {
   type AuthorizationActionRequiredResult,
   type ChargeActionRequiredResult,
 } from "@/modules/transaction-result/action-required-result";
-import { type CancelSuccessResult } from "@/modules/transaction-result/cancel-result";
+import {
+  type AuthorizationReleasedResult,
+  type CancelSuccessResult,
+} from "@/modules/transaction-result/cancel-result";
 import {
   type AuthorizationFailureResult,
   type ChargeFailureResult,
@@ -37,6 +40,7 @@ type WebhookTransactionResult =
   | ChargeFailureResult
   | AuthorizationFailureResult
   | CancelSuccessResult
+  | AuthorizationReleasedResult
   | RefundSuccessResult
   | RefundFailureResult
   | RefundRequestResult;

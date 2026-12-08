@@ -5,6 +5,7 @@ import type Stripe from "stripe";
 
 import { BaseError } from "@/lib/errors";
 import { createLogger } from "@/lib/logger";
+import { resolveReleasedAuthorizationFromStripePaymentIntent } from "@/modules/saleor/resolve-released-authorization-from-stripe-payment-intent";
 import { resolveSaleorMoneyFromStripePaymentIntent } from "@/modules/saleor/resolve-saleor-money-from-stripe-payment-intent";
 import { type SaleorApiUrl } from "@/modules/saleor/saleor-api-url";
 import { type SaleorMoney } from "@/modules/saleor/saleor-money";
@@ -18,7 +19,10 @@ import {
 import { createStripePaymentIntentStatus } from "@/modules/stripe/stripe-payment-intent-status";
 import { createTimestampFromStripeEvent } from "@/modules/stripe/stripe-timestamps";
 import { type IStripePaymentIntentsApi } from "@/modules/stripe/types";
-import { CancelSuccessResult } from "@/modules/transaction-result/cancel-result";
+import {
+  AuthorizationReleasedResult,
+  CancelSuccessResult,
+} from "@/modules/transaction-result/cancel-result";
 import {
   AuthorizationFailureResult,
   ChargeFailureResult,
@@ -184,7 +188,7 @@ export class StripePaymentIntentHandler {
     appId: string;
     saleorApiUrl: SaleorApiUrl;
     stripePaymentIntentsApi: IStripePaymentIntentsApi;
-  }): Promise<Result<TransactionEventReportVariablesResolver, PossibleErrors>> {
+  }): Promise<Result<TransactionEventReportVariablesResolver[], PossibleErrors>> {
     if (!this.checkIfEventIsSupported(event)) {
       return err(new StripePaymentIntentHandler.NotSupportedEventError("Unsupported event type"));
     }
@@ -242,11 +246,53 @@ export class StripePaymentIntentHandler {
       : null;
 
     switch (event.type) {
-      case "payment_intent.succeeded":
+      case "payment_intent.succeeded": {
+        const charge = new TransactionEventReportVariablesResolver({
+          saleorMoney,
+          transactionResult: mapPaymentIntentStatusToTransactionResult(
+            paymentIntentStatus,
+            resolvedTransactionFlow,
+          ),
+          timestamp,
+          saleorTransactionId,
+          stripeObjectId: stripePaymentIntentId,
+          externalUrl,
+          paymentMethodDetails,
+        });
+        const releasedResult = resolveReleasedAuthorizationFromStripePaymentIntent(
+          event.data.object,
+        );
+
+        if (releasedResult.isErr()) {
+          return err(releasedResult.error);
+        }
+
+        if (!releasedResult.value) {
+          return ok([charge]);
+        }
+
+        /*
+         * Reported after the charge, so Saleor's authorized amount loses the captured part first
+         * and then what Stripe released (OPI-415).
+         */
+        return ok([
+          charge,
+          new TransactionEventReportVariablesResolver({
+            saleorMoney: releasedResult.value,
+            transactionResult: new AuthorizationReleasedResult(),
+            timestamp,
+            saleorTransactionId,
+            stripeObjectId: stripePaymentIntentId,
+            externalUrl,
+            paymentMethodDetails: null,
+          }),
+        ]);
+      }
+
       case "payment_intent.processing":
       case "payment_intent.requires_action":
       case "payment_intent.amount_capturable_updated": {
-        return ok(
+        return ok([
           new TransactionEventReportVariablesResolver({
             saleorMoney,
             transactionResult: mapPaymentIntentStatusToTransactionResult(
@@ -259,7 +305,7 @@ export class StripePaymentIntentHandler {
             externalUrl,
             paymentMethodDetails,
           }),
-        );
+        ]);
       }
 
       case "payment_intent.payment_failed": {
@@ -268,7 +314,7 @@ export class StripePaymentIntentHandler {
             ? new AuthorizationFailureResult()
             : new ChargeFailureResult();
 
-        return ok(
+        return ok([
           new TransactionEventReportVariablesResolver({
             saleorMoney,
             transactionResult: failureResult,
@@ -278,11 +324,11 @@ export class StripePaymentIntentHandler {
             externalUrl,
             paymentMethodDetails,
           }),
-        );
+        ]);
       }
 
       case "payment_intent.canceled": {
-        return ok(
+        return ok([
           new TransactionEventReportVariablesResolver({
             transactionResult: new CancelSuccessResult(),
             saleorMoney,
@@ -292,7 +338,7 @@ export class StripePaymentIntentHandler {
             externalUrl,
             paymentMethodDetails,
           }),
-        );
+        ]);
       }
     }
   }

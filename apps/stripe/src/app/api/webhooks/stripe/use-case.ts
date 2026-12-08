@@ -198,13 +198,15 @@ export class StripeWebhookUseCase {
 
         const handler = new StripeRefundHandler();
 
-        return handler.processRefundEvent({
-          event,
-          stripeEnv,
-          transactionRecorder: this.transactionRecorder,
-          appId,
-          saleorApiUrl,
-        });
+        return (
+          await handler.processRefundEvent({
+            event,
+            stripeEnv,
+            transactionRecorder: this.transactionRecorder,
+            appId,
+            saleorApiUrl,
+          })
+        ).map((report) => [report]);
       }
 
       default: {
@@ -405,32 +407,43 @@ export class StripeWebhookUseCase {
       return err(new StripeWebhookSeverErrorResponse());
     }
 
-    loggerContext.set(
-      ObservabilityAttributes.TRANSACTION_ID,
-      processingResult.value.saleorTransactionId,
-    );
-    loggerContext.set("amount", processingResult.value.saleorMoney.amount);
-    loggerContext.set("result", processingResult.value.transactionResult.result);
+    const [firstReport] = processingResult.value;
 
-    const reportResult = await transactionEventReporter.reportTransactionEvent(
-      processingResult.value.resolveEventReportVariables(),
-    );
+    loggerContext.set(ObservabilityAttributes.TRANSACTION_ID, firstReport.saleorTransactionId);
+    loggerContext.set("amount", firstReport.saleorMoney.amount);
+    loggerContext.set("result", firstReport.transactionResult.result);
 
-    if (reportResult.isErr()) {
-      if (reportResult.error instanceof TransactionEventReporterErrors.AlreadyReportedError) {
-        this.logger.info("Transaction event already reported");
+    /*
+     * One Stripe event can call for more than one Saleor event: a capture below the authorization is
+     * its charge, then what Stripe released (OPI-415). Each is reported in order; one Saleor already
+     * has is skipped, so a redelivery after a failure reports only what is missing.
+     */
+    for (const report of processingResult.value) {
+      const reportResult = await transactionEventReporter.reportTransactionEvent(
+        report.resolveEventReportVariables(),
+      );
+      const reported = {
+        result: report.transactionResult.result,
+        amount: report.saleorMoney.amount,
+      };
 
-        return ok(new StripeWebhookSuccessResponse());
+      if (reportResult.isErr()) {
+        if (reportResult.error instanceof TransactionEventReporterErrors.AlreadyReportedError) {
+          this.logger.info("Transaction event already reported", reported);
+
+          continue;
+        }
+
+        this.logger.error("Failed to report transaction event", {
+          ...reported,
+          error: reportResult.error,
+        });
+
+        return err(new StripeWebhookSeverErrorResponse());
       }
 
-      this.logger.error("Failed to report transaction event", {
-        error: reportResult.error,
-      });
-
-      return err(new StripeWebhookSeverErrorResponse());
+      this.logger.info("Transaction event reported", reported);
     }
-
-    this.logger.info("Transaction event reported");
 
     return ok(new StripeWebhookSuccessResponse());
   }
