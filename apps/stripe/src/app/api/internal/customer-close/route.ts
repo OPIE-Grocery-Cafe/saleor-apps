@@ -21,7 +21,8 @@ const logger = createLogger("CustomerCloseRoute");
 const NO_STORE = { "cache-control": "no-store" };
 
 /**
- * Account deletion: close the Saleor user's Stripe customer (`StoredPaymentCustomerCloser`). Called by
+ * Account deletion: close the Saleor user's Stripe customer (`StoredPaymentCustomerCloser`): its saved
+ * payment methods are detached and the customer itself is kept. Called by
  * the sync service's purge, signed like the authorization-status lookup with the Saleor user ID in the
  * transaction ID's place: `X-Opie-Signature: v1=<HMAC-SHA256(OPIE_INTERNAL_SECRET,
  * "<timestamp>.<saleor_user_id>.<saleor_api_url>")>`. Answers 200 `{status: "closed" | "no_customer"

@@ -19,7 +19,8 @@ const REQUEST = "account-deletion:7f3a:stripe";
 
 function fakeStripe() {
   return {
-    customers: { retrieve: vi.fn(), del: vi.fn() },
+    customers: { retrieve: vi.fn(), del: vi.fn(), listPaymentMethods: vi.fn().mockReturnValue([]) },
+    paymentMethods: { detach: vi.fn(), retrieve: vi.fn() },
     paymentIntents: { list: vi.fn().mockReturnValue([]) },
     charges: { list: vi.fn().mockReturnValue([]) },
     disputes: { list: vi.fn().mockReturnValue([]) },
@@ -57,7 +58,8 @@ describe("StoredPaymentCustomerCloser", () => {
     vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     vi.spyOn(customerRepo, "remove").mockResolvedValue();
     stripe.customers.retrieve.mockResolvedValue({ id: "cus_123", object: "customer" });
-    stripe.customers.del.mockResolvedValue({ id: "cus_123", deleted: true });
+    stripe.customers.listPaymentMethods.mockReturnValue([{ id: "pm_1" }, { id: "pm_2" }]);
+    stripe.paymentMethods.detach.mockImplementation(async (id: string) => ({ id, customer: null }));
     closer = new StoredPaymentCustomerCloser({
       appConfigRepo: mockedAppConfigRepo,
       customerRepo,
@@ -65,7 +67,7 @@ describe("StoredPaymentCustomerCloser", () => {
     });
   });
 
-  it("deletes the Stripe customer and its mapping when nothing is pending", async () => {
+  it("detaches every saved payment method, keeps the customer and removes the mapping", async () => {
     stripe.paymentIntents.list.mockReturnValue([
       { status: "succeeded" },
       { status: "canceled" },
@@ -84,12 +86,29 @@ describe("StoredPaymentCustomerCloser", () => {
     // Only a disputed charge's disputes are read.
     expect(stripe.disputes.list).toHaveBeenCalledTimes(1);
     expect(stripe.disputes.list).toHaveBeenCalledWith({ charge: "ch_2", limit: 100 });
-    expect(stripe.customers.del).toHaveBeenCalledWith("cus_123", {
-      idempotencyKey: expect.stringMatching(/^opie_[a-f0-9]{64}$/),
-    });
+    expect(stripe.customers.listPaymentMethods).toHaveBeenCalledWith("cus_123", { limit: 100 });
+    expect(stripe.paymentMethods.detach.mock.calls.map(([id]) => id)).toStrictEqual([
+      "pm_1",
+      "pm_2",
+    ]);
+    for (const [, , options] of stripe.paymentMethods.detach.mock.calls) {
+      expect(options.idempotencyKey).toMatch(/^opie_[a-f0-9]{64}$/);
+    }
+    // The customer, with its payments, refunds and disputes, stays in Stripe.
+    expect(stripe.customers.del).not.toHaveBeenCalled();
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
     expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
     // Two configurations of one account: Stripe is asked once.
     expect(stripe.customers.retrieve).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes a customer with no saved payment methods, keeping it", async () => {
+    stripe.customers.listPaymentMethods.mockReturnValue([]);
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    expect(stripe.customers.del).not.toHaveBeenCalled();
+    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
   it.each(["requires_capture", "processing", "requires_action"])(
@@ -101,7 +120,7 @@ describe("StoredPaymentCustomerCloser", () => {
         status: "pending",
         reason: "payment_in_progress",
       });
-      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
       expect(customerRepo.remove).not.toHaveBeenCalled();
     },
   );
@@ -116,7 +135,7 @@ describe("StoredPaymentCustomerCloser", () => {
         status: "pending",
         reason: "open_dispute",
       });
-      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
       expect(customerRepo.remove).not.toHaveBeenCalled();
     },
   );
@@ -128,17 +147,17 @@ describe("StoredPaymentCustomerCloser", () => {
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
       status: "no_customer",
     });
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(2);
     expect(stripe.customers.retrieve).toHaveBeenCalledTimes(1);
   });
 
-  it("answers no_customer for a customer Stripe already deleted, and removes the mapping left behind", async () => {
+  it("answers no_customer for a customer already deleted in Stripe, and removes the mapping left behind", async () => {
     stripe.customers.retrieve.mockResolvedValue({ id: "cus_123", deleted: true });
 
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
       status: "no_customer",
     });
-    expect(stripe.customers.del).not.toHaveBeenCalled();
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
     expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
@@ -149,11 +168,12 @@ describe("StoredPaymentCustomerCloser", () => {
     mockedAppConfigRepo.getRootConfig.mockResolvedValue(rootConfig("primary-key", "other-key"));
     stripe.customers.retrieve.mockRejectedValue(missing());
     other.customers.retrieve.mockResolvedValue({ id: "cus_123", object: "customer" });
-    other.customers.del.mockResolvedValue({ id: "cus_123", deleted: true });
+    other.customers.listPaymentMethods.mockReturnValue([{ id: "pm_9" }]);
+    other.paymentMethods.detach.mockResolvedValue({ id: "pm_9", customer: null });
 
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
-    expect(other.customers.del).toHaveBeenCalled();
-    expect(stripe.customers.del).not.toHaveBeenCalled();
+    expect(other.paymentMethods.detach).toHaveBeenCalledWith("pm_9", undefined, expect.anything());
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
   });
 
   it("answers no_customer when no configured account knows the customer", async () => {
@@ -165,30 +185,35 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
-  it("answers no_customer when the customer was deleted between the checks and the delete", async () => {
-    stripe.customers.del.mockRejectedValue(missing());
+  it.each([
+    ["detached from the customer", { id: "pm_1", customer: null }],
+    ["moved to another customer", { id: "pm_1", customer: "cus_other" }],
+  ])("closes when a payment method was %s since the list", async (_, current) => {
+    stripe.paymentMethods.detach.mockRejectedValueOnce(
+      Object.assign(new Error("not attached"), { type: "StripeInvalidRequestError" }),
+    );
+    stripe.paymentMethods.retrieve.mockResolvedValue(current);
 
-    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
-      status: "no_customer",
-    });
-    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
-    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
-  });
-
-  it("answers closed after a successful delete, removing the mapping once", async () => {
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(2);
     expect(customerRepo.remove).toHaveBeenCalledTimes(1);
-    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
-  it("fails, keeping the mapping, when the delete fails for another reason", async () => {
-    stripe.customers.del.mockRejectedValue(
+  it("closes when a payment method no longer exists at its detach", async () => {
+    stripe.paymentMethods.detach.mockRejectedValueOnce(missing());
+    stripe.paymentMethods.retrieve.mockRejectedValue(missing());
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+  });
+
+  it("fails, keeping the mapping, when a detach fails and the method is still attached", async () => {
+    stripe.paymentMethods.detach.mockRejectedValue(
       Object.assign(new Error("Stripe is down"), { type: "StripeAPIError", code: "api_error" }),
     );
+    stripe.paymentMethods.retrieve.mockResolvedValue({ id: "pm_1", customer: "cus_123" });
 
     await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(1);
     expect(customerRepo.remove).not.toHaveBeenCalled();
   });
 
@@ -201,14 +226,39 @@ describe("StoredPaymentCustomerCloser", () => {
     expect(customerRepo.remove).not.toHaveBeenCalled();
   });
 
-  it("uses one idempotency key per request", async () => {
+  it("detaches on retry only what is still attached after a partial failure", async () => {
+    stripe.paymentMethods.detach
+      .mockResolvedValueOnce({ id: "pm_1", customer: null })
+      .mockRejectedValueOnce(Object.assign(new Error("Stripe is down"), { code: "api_error" }));
+    stripe.paymentMethods.retrieve.mockResolvedValue({ id: "pm_2", customer: "cus_123" });
+
+    await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
+    expect(customerRepo.remove).not.toHaveBeenCalled();
+
+    stripe.customers.listPaymentMethods.mockReturnValue([{ id: "pm_2" }]);
+
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    expect(stripe.paymentMethods.detach.mock.calls.map(([id]) => id)).toStrictEqual([
+      "pm_1",
+      "pm_2",
+      "pm_2",
+    ]);
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses one idempotency key per request and payment method", async () => {
     await closer.close(access, USER, REQUEST);
     await closer.close(access, USER, REQUEST);
     await closer.close(access, USER, "account-deletion:other:stripe");
-    const keys = stripe.customers.del.mock.calls.map(([, options]) => options.idempotencyKey);
+    const keys = stripe.paymentMethods.detach.mock.calls.map(
+      ([, , options]) => options.idempotencyKey,
+    );
 
-    expect(keys[0]).toBe(keys[1]);
-    expect(keys[2]).not.toBe(keys[0]);
+    // pm_1 and pm_2 of the first call, again for the repeat, then for the other request.
+    expect(keys[0]).toBe(keys[2]);
+    expect(keys[1]).toBe(keys[3]);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys[4]).not.toBe(keys[0]);
   });
 
   describe("paging", () => {
@@ -236,7 +286,7 @@ describe("StoredPaymentCustomerCloser", () => {
         status: "pending",
         reason: "payment_in_progress",
       });
-      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
       expect(customerRepo.remove).not.toHaveBeenCalled();
     });
 
@@ -259,12 +309,36 @@ describe("StoredPaymentCustomerCloser", () => {
         reason: "open_dispute",
       });
       expect(stripe.disputes.list).toHaveBeenCalledTimes(2);
-      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
       expect(customerRepo.remove).not.toHaveBeenCalled();
     });
 
+    it("reads every page of saved payment methods before detaching any", async () => {
+      const listed = Array.from({ length: 101 }, (_, index) => ({ id: `pm_${index}` }));
+      let read = 0;
+
+      stripe.customers.listPaymentMethods.mockReturnValue(
+        (async function* () {
+          for await (const method of pages(listed.slice(0, 100), listed.slice(100))) {
+            read += 1;
+            yield method;
+          }
+        })(),
+      );
+      stripe.paymentMethods.detach.mockImplementation(async (id: string) => {
+        expect(read).toBe(101);
+
+        return { id, customer: null };
+      });
+
+      await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
+        status: "closed",
+      });
+      expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(101);
+    });
+
     it.each(["paymentIntents", "charges", "disputes"] as const)(
-      "fails, deleting nothing, when paging %s fails partway",
+      "fails, detaching nothing, when paging %s fails partway",
       async (list) => {
         stripe.charges.list.mockReturnValue([{ id: "ch_1", disputed: true }]);
         stripe[list].list.mockReturnValue(
@@ -274,37 +348,33 @@ describe("StoredPaymentCustomerCloser", () => {
         );
 
         await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
-        expect(stripe.customers.del).not.toHaveBeenCalled();
+        expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
         expect(customerRepo.remove).not.toHaveBeenCalled();
       },
     );
+
+    it("fails, detaching nothing, when paging saved payment methods fails partway", async () => {
+      stripe.customers.listPaymentMethods.mockReturnValue(failingAfter([{ id: "pm_1" }]));
+
+      await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("Stripe is down");
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+      expect(customerRepo.remove).not.toHaveBeenCalled();
+    });
   });
 
-  it("answers no_customer on the retry after Stripe deleted the customer but removing the mapping failed", async () => {
+  it("closes on the retry after the methods were detached but removing the mapping failed", async () => {
     vi.mocked(customerRepo.remove).mockRejectedValueOnce(new Error("connection terminated"));
 
     await expect(closer.close(access, USER, REQUEST)).rejects.toThrow("connection terminated");
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(2);
 
-    // The mapping is still there; Stripe now reports the customer deleted.
-    stripe.customers.retrieve.mockResolvedValue({ id: "cus_123", deleted: true });
+    // Nothing is attached any more; the customer is still there.
+    stripe.customers.listPaymentMethods.mockReturnValue([]);
 
-    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
-      status: "no_customer",
-    });
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
+    expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(2);
     expect(customerRepo.remove).toHaveBeenCalledTimes(2);
     expect(customerRepo.remove).toHaveBeenLastCalledWith(access, USER, "cus_123");
-  });
-
-  it("answers no_customer when the delete's response was lost and Stripe answers the retry resource_missing", async () => {
-    stripe.customers.del.mockRejectedValue(missing());
-
-    await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
-      status: "no_customer",
-    });
-    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
-    expect(customerRepo.remove).toHaveBeenCalledWith(access, USER, "cus_123");
   });
 
   it.each(["succeeded", "canceled", "requires_payment_method", "requires_confirmation"])(
@@ -315,7 +385,7 @@ describe("StoredPaymentCustomerCloser", () => {
       await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({
         status: "closed",
       });
-      expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+      expect(customerRepo.remove).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -324,7 +394,7 @@ describe("StoredPaymentCustomerCloser", () => {
     stripe.disputes.list.mockReturnValue([{ status }]);
 
     await expect(closer.close(access, USER, REQUEST)).resolves.toStrictEqual({ status: "closed" });
-    expect(stripe.customers.del).toHaveBeenCalledTimes(1);
+    expect(customerRepo.remove).toHaveBeenCalledTimes(1);
   });
 
   it("fails, changing nothing, for an installation with no Stripe configuration", async () => {
@@ -339,7 +409,7 @@ describe("StoredPaymentCustomerCloser", () => {
 
   describe("readiness", () => {
     function expectNothingChanged() {
-      expect(stripe.customers.del).not.toHaveBeenCalled();
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
       expect(customerRepo.remove).not.toHaveBeenCalled();
     }
 
