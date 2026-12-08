@@ -1,0 +1,12 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": "..",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@/generated/*": ["generated/*"],
+      "@/package.json": ["package.json"],
+      "@sentry/nextjs": ["./scripts/node-sentry.ts"]
+    }
+  }
+}
