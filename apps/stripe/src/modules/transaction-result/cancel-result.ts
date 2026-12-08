@@ -3,7 +3,11 @@ import { type Actions } from "@/generated/app-webhooks-types/transaction-cancela
 export class CancelSuccessResult {
   readonly result = "CANCEL_SUCCESS" as const;
   readonly actions: Actions = [];
-  readonly message = "Payment intent was cancelled";
+  readonly message: string;
+
+  constructor(message = "Payment intent was cancelled") {
+    this.message = message;
+  }
 }
 
 /**

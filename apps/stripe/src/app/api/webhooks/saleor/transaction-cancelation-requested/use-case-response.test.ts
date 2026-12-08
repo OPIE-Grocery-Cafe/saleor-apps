@@ -38,6 +38,29 @@ describe("TransactionCancellationRequestedUseCaseResponses", () => {
         }
       `);
     });
+
+    it("getResponse() leaves out time when there is no timestamp, so Saleor records the event at now", async () => {
+      const response = new TransactionCancelationRequestedUseCaseResponses.Success({
+        saleorMoney: getMockedSaleorMoney(),
+        transactionResult: new CancelSuccessResult(
+          "Payment intent was already cancelled in Stripe",
+        ),
+        stripePaymentIntentId: mockedStripePaymentIntentId,
+        timestamp: null,
+        appContext: {
+          stripeEnv: "TEST",
+        },
+      });
+
+      expect(await response.getResponse().json()).toStrictEqual({
+        actions: [],
+        amount: 10,
+        externalUrl: "https://dashboard.stripe.com/test/payments/pi_TEST_TEST_TEST",
+        message: "Payment intent was already cancelled in Stripe",
+        pspReference: "pi_TEST_TEST_TEST",
+        result: "CANCEL_SUCCESS",
+      });
+    });
   });
 
   describe("Failure", () => {
