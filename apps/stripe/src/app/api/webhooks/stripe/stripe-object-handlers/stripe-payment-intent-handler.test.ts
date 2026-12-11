@@ -2,7 +2,10 @@ import { err, ok } from "neverthrow";
 import type Stripe from "stripe";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { mockedSaleorSchemaVersionNotSupportingPaymentMethodDetails } from "@/__tests__/mocks/constants";
+import {
+  mockedSaleorSchemaVersionNotSupportingPaymentMethodDetails,
+  mockedSaleorTransactionId,
+} from "@/__tests__/mocks/constants";
 import { getMockedRecordedTransaction } from "@/__tests__/mocks/mocked-recorded-transaction";
 import { mockedStripePaymentIntentId } from "@/__tests__/mocks/mocked-stripe-payment-intent-id";
 import { mockedStripePaymentIntentsApi } from "@/__tests__/mocks/mocked-stripe-payment-intents-api";
@@ -496,6 +499,136 @@ describe("StripePaymentIntentHandler", () => {
           expect(saleorPaymentMethodDetailsInput).toBeNull();
         },
       );
+    });
+
+    describe("type: payment_intent.payment_failed with Stripe's decline detail", () => {
+      const googlePayDecline = {
+        type: "card_error",
+        code: "card_declined",
+        decline_code: "authentication_required",
+        message: "Your card was declined. This transaction requires authentication.",
+        payment_method: {
+          type: "card",
+          billing_details: { name: "Test Customer", email: "customer@example.com" },
+          card: { last4: "4242", wallet: { type: "google_pay" } },
+        },
+      } as unknown as Stripe.PaymentIntent.LastPaymentError;
+
+      const expectedMessage =
+        "Payment intent failed (type card_error, code card_declined, decline authentication_required, wallet google_pay, method card)";
+
+      const processFailedEvent = async ({
+        resolvedTransactionFlow,
+        lastPaymentError,
+      }: {
+        resolvedTransactionFlow: ReturnType<typeof createResolvedTransactionFlow>;
+        lastPaymentError: Stripe.PaymentIntent.LastPaymentError | null;
+      }) => {
+        const mockTransactionRecorder = new MockedTransactionRecorder();
+
+        mockTransactionRecorder.transactions = {
+          [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+            resolvedTransactionFlow,
+            saleorSchemaVersion: mockedSaleorSchemaVersionNotSupportingPaymentMethodDetails,
+          }),
+        };
+
+        const event = getMockedPaymentIntentPaymentFailedEvent();
+
+        event.data.object.last_payment_error = lastPaymentError;
+        event.data.object.client_secret = "pi_secret_should_not_be_logged";
+
+        const handler = new StripePaymentIntentHandler();
+        const warnSpy = vi.spyOn(handler.logger, "warn");
+        const result = await handler.processPaymentIntentEvent({
+          event,
+          transactionRecorder: mockTransactionRecorder,
+          appId: "appId",
+          saleorApiUrl: mockedSaleorApiUrl,
+          stripeEnv: "LIVE",
+          stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+        });
+
+        return {
+          variables: result._unsafeUnwrap()[0].resolveEventReportVariables(),
+          warnSpy,
+        };
+      };
+
+      it("reports a declined Google Pay authorization with Stripe's codes and logs them", async () => {
+        const { variables, warnSpy } = await processFailedEvent({
+          resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          lastPaymentError: googlePayDecline,
+        });
+
+        expect(variables.type).toBe("AUTHORIZATION_FAILURE");
+        expect(variables.message).toBe(expectedMessage);
+        expect(variables.actions).toStrictEqual(["CANCEL"]);
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith("Stripe PaymentIntent failed", {
+          stripePaymentIntentId: mockedStripePaymentIntentId,
+          saleorTransactionId: mockedSaleorTransactionId,
+          type: "card_error",
+          code: "card_declined",
+          declineCode: "authentication_required",
+          wallet: "google_pay",
+          paymentMethodType: "card",
+        });
+
+        const logged = JSON.stringify(warnSpy.mock.calls);
+
+        expect(logged).not.toContain("Your card was declined");
+        expect(logged).not.toContain("4242");
+        expect(logged).not.toContain("customer@example.com");
+        expect(logged).not.toContain("Test Customer");
+        expect(logged).not.toContain("pi_secret_should_not_be_logged");
+      });
+
+      it("reports a declined charge with the same codes", async () => {
+        const { variables } = await processFailedEvent({
+          resolvedTransactionFlow: createResolvedTransactionFlow("CHARGE"),
+          lastPaymentError: googlePayDecline,
+        });
+
+        expect(variables.type).toBe("CHARGE_FAILURE");
+        expect(variables.message).toBe(expectedMessage);
+        expect(variables.actions).toStrictEqual(["CHARGE"]);
+      });
+
+      it("keeps the plain message when Stripe gives no last_payment_error", async () => {
+        const { variables, warnSpy } = await processFailedEvent({
+          resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          lastPaymentError: null,
+        });
+
+        expect(variables.type).toBe("AUTHORIZATION_FAILURE");
+        expect(variables.message).toBe("Payment intent failed");
+        expect(warnSpy).toHaveBeenCalledWith("Stripe PaymentIntent failed", {
+          stripePaymentIntentId: mockedStripePaymentIntentId,
+          saleorTransactionId: mockedSaleorTransactionId,
+        });
+      });
+
+      it("leaves values that are not code-shaped out of the message and the log", async () => {
+        const { variables, warnSpy } = await processFailedEvent({
+          resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+          lastPaymentError: {
+            type: "card_error",
+            code: "Card Declined",
+            decline_code: `pi_${"a".repeat(70)}`,
+            payment_method: { type: "card", card: { wallet: null } },
+          } as unknown as Stripe.PaymentIntent.LastPaymentError,
+        });
+
+        expect(variables.message).toBe("Payment intent failed (type card_error, method card)");
+        expect(warnSpy).toHaveBeenCalledWith("Stripe PaymentIntent failed", {
+          stripePaymentIntentId: mockedStripePaymentIntentId,
+          saleorTransactionId: mockedSaleorTransactionId,
+          type: "card_error",
+          paymentMethodType: "card",
+        });
+      });
     });
 
     describe("type: payment_intent.canceled", () => {

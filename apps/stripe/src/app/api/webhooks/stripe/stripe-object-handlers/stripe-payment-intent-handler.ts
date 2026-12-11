@@ -26,6 +26,8 @@ import {
 import {
   AuthorizationFailureResult,
   ChargeFailureResult,
+  type PaymentFailureDetail,
+  sanitizePaymentFailureDetail,
 } from "@/modules/transaction-result/failure-result";
 import { mapPaymentIntentStatusToTransactionResult } from "@/modules/transaction-result/map-payment-intent-status-to-transaction-result";
 import {
@@ -174,6 +176,18 @@ export class StripePaymentIntentHandler {
     return paymentMethodDetailsResult.value;
   }
 
+  private resolvePaymentFailureDetail(paymentIntent: Stripe.PaymentIntent): PaymentFailureDetail {
+    const lastPaymentError = paymentIntent.last_payment_error;
+
+    return {
+      type: lastPaymentError?.type,
+      code: lastPaymentError?.code,
+      declineCode: lastPaymentError?.decline_code,
+      paymentMethodType: lastPaymentError?.payment_method?.type,
+      wallet: lastPaymentError?.payment_method?.card?.wallet?.type,
+    };
+  }
+
   async processPaymentIntentEvent({
     event,
     stripeEnv,
@@ -309,10 +323,22 @@ export class StripePaymentIntentHandler {
       }
 
       case "payment_intent.payment_failed": {
+        const failureDetail = this.resolvePaymentFailureDetail(event.data.object);
+
+        /*
+         * Only code-shaped values are logged: never the error message, card digits, billing details
+         * or client secret.
+         */
+        this.logger.warn("Stripe PaymentIntent failed", {
+          stripePaymentIntentId,
+          saleorTransactionId,
+          ...sanitizePaymentFailureDetail(failureDetail),
+        });
+
         const failureResult =
           resolvedTransactionFlow === "AUTHORIZATION"
-            ? new AuthorizationFailureResult()
-            : new ChargeFailureResult();
+            ? new AuthorizationFailureResult(failureDetail)
+            : new ChargeFailureResult(failureDetail);
 
         return ok([
           new TransactionEventReportVariablesResolver({
