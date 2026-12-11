@@ -20,6 +20,7 @@ import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-fl
 import { createSaleorTransactionFlow } from "@/modules/saleor/saleor-transaction-flow";
 import {
   type ITransactionEventReporter,
+  TransactionEventReporterErrors,
   type TransactionEventReportResultResult,
 } from "@/modules/saleor/transaction-event-reporter";
 import { createStripePaymentIntentId } from "@/modules/stripe/stripe-payment-intent-id";
@@ -31,6 +32,10 @@ import {
 } from "@/modules/stripe/types";
 import { RecordedTransaction } from "@/modules/transactions-recording/domain/recorded-transaction";
 
+import {
+  StripeWebhookSeverErrorResponse,
+  StripeWebhookSuccessResponse,
+} from "./stripe-webhook-responses";
 import { StripeWebhookUseCase } from "./use-case";
 import { WebhookParams } from "./webhook-params";
 
@@ -191,7 +196,7 @@ describe("StripeWebhookUseCase - Error cases", () => {
     `);
   });
 
-  it("Returns error if payment_intent belongs to a different Saleor installation and does not call DB", async () => {
+  it("Acknowledges with 200 a payment_intent that belongs to a different Saleor installation and does not call DB", async () => {
     const event = getMockedPaymentIntentSucceededEvent();
 
     event.data.object.metadata = {
@@ -211,10 +216,10 @@ describe("StripeWebhookUseCase - Error cases", () => {
       webhookParams: webhookParams,
     });
 
-    expect(result._unsafeUnwrapErr()).toMatchInlineSnapshot(`
+    expect(result._unsafeUnwrap()).toMatchInlineSnapshot(`
       ObjectCreatedOutsideOfSaleorResponse {
         "message": "Object created outside of Saleor is not processable",
-        "statusCode": 400,
+        "statusCode": 200,
       }
     `);
 
@@ -222,7 +227,7 @@ describe("StripeWebhookUseCase - Error cases", () => {
     expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
   });
 
-  it("Returns error if refund belongs to a different Saleor installation and does not call DB", async () => {
+  it("Acknowledges with 200 a refund that belongs to a different Saleor installation and does not call DB", async () => {
     const event = {
       type: "charge.refund.updated",
       data: {
@@ -250,10 +255,10 @@ describe("StripeWebhookUseCase - Error cases", () => {
       webhookParams: webhookParams,
     });
 
-    expect(result._unsafeUnwrapErr()).toMatchInlineSnapshot(`
+    expect(result._unsafeUnwrap()).toMatchInlineSnapshot(`
       ObjectCreatedOutsideOfSaleorResponse {
         "message": "Object created outside of Saleor is not processable",
-        "statusCode": 400,
+        "statusCode": 200,
       }
     `);
 
@@ -420,5 +425,156 @@ describe("StripeWebhookUseCase - Error cases", () => {
         "statusCode": 500,
       }
     `);
+  });
+
+  describe("acknowledging verified events that need no work, keeping retryable failures retryable (D-301)", () => {
+    const recordChargeTransaction = (stripePiId = mockedStripePaymentIntentId) => {
+      mockTransactionRecorder.transactions = {
+        [stripePiId]: new RecordedTransaction({
+          saleorTransactionId: mockedSaleorTransactionId,
+          stripePaymentIntentId: stripePiId,
+          saleorTransactionFlow: createSaleorTransactionFlow("CHARGE"),
+          resolvedTransactionFlow: createResolvedTransactionFlow("CHARGE"),
+          selectedPaymentMethod: "card",
+          saleorSchemaVersion: mockedSaleorSchemaVersionSupportingPaymentMethodDetails,
+        }),
+      };
+    };
+
+    beforeEach(() => {
+      mockEventReporter.reportTransactionEvent.mockReset();
+      vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementation(async () =>
+        ok({ payment_method: null }),
+      );
+    });
+
+    it("answers 200 to a verified event for an object type the app does not handle, without reporting", async () => {
+      const event = {
+        id: "evt_charge",
+        type: "charge.succeeded",
+        data: {
+          object: {
+            object: "charge",
+            id: "ch_id",
+            metadata: {
+              saleor_transaction_id: mockedSaleorTransactionId as string,
+            },
+          },
+        },
+      } as unknown as Stripe.ChargeSucceededEvent;
+
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap()).toMatchInlineSnapshot(`
+        StripeWebhookIgnoredObjectResponse {
+          "message": "Object type is not handled, event ignored",
+          "statusCode": 200,
+        }
+      `);
+      expect(result._unsafeUnwrap().getResponse().status).toBe(200);
+      expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
+    });
+
+    it("answers a PaymentIntent without saleor_transaction_id with an HTTP 200 response", async () => {
+      const event = getMockedPaymentIntentSucceededEvent();
+
+      event.data.object.metadata = {};
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap().getResponse().status).toBe(200);
+      expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
+    });
+
+    it("still answers 400 to an event whose signature does not verify", async () => {
+      eventVerify.verifyEvent.mockImplementationOnce(() =>
+        err(new StripeEventParsingError("No signatures found matching the expected signature")),
+      );
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr().getResponse().status).toBe(400);
+      expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
+    });
+
+    it("still answers 400 when the configuration is missing", async () => {
+      vi.spyOn(mockedAppConfigRepo, "getStripeConfig").mockImplementationOnce(async () => ok(null));
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr().getResponse().status).toBe(400);
+    });
+
+    it("still answers 400 when the Saleor transaction was never recorded", async () => {
+      eventVerify.verifyEvent.mockImplementationOnce(() =>
+        ok(getMockedPaymentIntentSucceededEvent()),
+      );
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr().getResponse().status).toBe(400);
+    });
+
+    it("answers 500 when Saleor fails to take the report, so Stripe retries", async () => {
+      const event = getMockedPaymentIntentSucceededEvent();
+
+      recordChargeTransaction(createStripePaymentIntentId(event.data.object.id));
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+      mockEventReporter.reportTransactionEvent.mockImplementationOnce(async () =>
+        err(new TransactionEventReporterErrors.ServerError("Saleor is down")),
+      );
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
+      expect(result._unsafeUnwrapErr().getResponse().status).toBe(500);
+    });
+
+    it("answers 200 to a duplicate delivery that Saleor already has", async () => {
+      const event = getMockedPaymentIntentSucceededEvent();
+
+      recordChargeTransaction(createStripePaymentIntentId(event.data.object.id));
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+      mockEventReporter.reportTransactionEvent.mockImplementationOnce(async () =>
+        err(new TransactionEventReporterErrors.AlreadyReportedError("Event already reported")),
+      );
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+      expect(result._unsafeUnwrap().getResponse().status).toBe(200);
+      expect(mockEventReporter.reportTransactionEvent).toHaveBeenCalledOnce();
+    });
   });
 });
