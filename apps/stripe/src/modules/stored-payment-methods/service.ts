@@ -21,6 +21,18 @@ export const StoredPaymentMethodUnavailableError = BaseError.subclass(
   },
 );
 
+function ownerOf(method: Stripe.PaymentMethod): string | undefined {
+  return typeof method.customer === "string" ? method.customer : method.customer?.id;
+}
+
+function isMissing(error: unknown): boolean {
+  return Boolean(
+    error && typeof error === "object" && "code" in error && error.code === "resource_missing",
+  );
+}
+
+const CARDS_PAGE_SIZE = 100;
+
 export class StoredPaymentMethodsService {
   private readonly logger = createLogger("StoredPaymentMethodsService");
   private readonly appConfigRepo: AppConfigRepo;
@@ -117,10 +129,11 @@ export class StoredPaymentMethodsService {
    * Saving a card the customer has already saved leaves one copy of it: the newest, which Stripe has
    * just verified. Copies of the same card number (Stripe's `card.fingerprint`) created before it are
    * detached, so the customer's list never shows the same card twice; only earlier copies, so two
-   * saves of one card at once keep the later one instead of detaching each other. Answers `gone` when
-   * the card is no longer attached to the customer (a newer copy replaced it, or it was removed), and
-   * `unknown` when Stripe can't be read: best effort, the card is saved either way and the failure is
-   * logged.
+   * saves of one card at once keep the later one instead of detaching each other. Every page of the
+   * customer's cards is read before the first detach, so a failed read detaches nothing. A copy
+   * something else detached in the meantime is skipped. Answers `gone` when the card is no longer
+   * attached to the customer (a newer copy replaced it, or it was removed), and `unknown` when Stripe
+   * can't be read: best effort, the card is saved either way and the failure is logged.
    */
   private async detachEarlierCopies(
     stripe: Stripe,
@@ -129,24 +142,24 @@ export class StoredPaymentMethodsService {
   ): Promise<"kept" | "gone" | "unknown"> {
     try {
       const saved = await stripe.paymentMethods.retrieve(paymentMethodId);
-      const owner = typeof saved.customer === "string" ? saved.customer : saved.customer?.id;
 
-      if (owner !== customerId) return "gone";
+      if (ownerOf(saved) !== customerId) return "gone";
       const fingerprint = saved.card?.fingerprint;
 
       if (!fingerprint) return "kept";
-      const methods = await stripe.paymentMethods.list({
-        customer: customerId,
-        type: "card",
-        limit: 100,
-      });
+      const methods = await this.listCards(stripe, customerId);
       const earlier = (method: Stripe.PaymentMethod) =>
         method.created < saved.created ||
         (method.created === saved.created && method.id < saved.id);
 
-      for (const method of methods.data) {
+      for (const method of methods) {
         if (method.card?.fingerprint === fingerprint && earlier(method)) {
-          await stripe.paymentMethods.detach(method.id);
+          try {
+            await stripe.paymentMethods.detach(method.id);
+          } catch (error) {
+            // Another save or a removal may have detached this copy since the list.
+            if (await this.isAttachedTo(stripe, method.id, customerId)) throw error;
+          }
         }
       }
 
@@ -163,14 +176,10 @@ export class StoredPaymentMethodsService {
     const customerId = await this.customerRepo.get(access, context.user.id);
 
     if (!customerId) return { paymentMethods: [] };
-    const paymentMethods = await stripe.paymentMethods.list({
-      customer: customerId,
-      type: "card",
-      limit: 100,
-    });
+    const paymentMethods = await this.listCards(stripe, customerId);
 
     return {
-      paymentMethods: paymentMethods.data.flatMap((method) => {
+      paymentMethods: paymentMethods.flatMap((method) => {
         if (!method.card) return [];
 
         return [
@@ -233,17 +242,74 @@ export class StoredPaymentMethodsService {
     const customerId = await this.customerRepo.get(access, context.user.id);
 
     if (!customerId) return { result: "FAILED_TO_DELETE", error: "Stripe customer not found" };
-    const paymentMethod = await stripe.paymentMethods.retrieve(context.paymentMethodId);
-    const methodCustomer =
-      typeof paymentMethod.customer === "string"
-        ? paymentMethod.customer
-        : paymentMethod.customer?.id;
+    let paymentMethod: Stripe.PaymentMethod;
 
+    try {
+      paymentMethod = await stripe.paymentMethods.retrieve(context.paymentMethodId);
+    } catch (error) {
+      // Stripe no longer has the card: there is nothing left to remove.
+      if (isMissing(error)) return { result: "SUCCESSFULLY_DELETED" };
+      throw error;
+    }
+    const methodCustomer = ownerOf(paymentMethod);
+
+    // Already detached (an earlier or concurrent removal): the removal's outcome already holds.
+    if (!methodCustomer) return { result: "SUCCESSFULLY_DELETED" };
     if (methodCustomer !== customerId)
       return { result: "FAILED_TO_DELETE", error: "Payment method customer mismatch" };
-    await stripe.paymentMethods.detach(context.paymentMethodId);
+
+    try {
+      await stripe.paymentMethods.detach(context.paymentMethodId);
+    } catch (error) {
+      /*
+       * A concurrent removal may have detached it between the retrieve and this detach; Stripe then
+       * refuses the detach. Its message isn't a contract, so the card is read again instead.
+       */
+      if (await this.isAttachedTo(stripe, context.paymentMethodId, customerId)) throw error;
+    }
 
     return { result: "SUCCESSFULLY_DELETED" };
+  }
+
+  /**
+   * Answers whether the payment method is still attached to the customer, reading it from Stripe.
+   * A payment method Stripe no longer has is not attached.
+   */
+  private async isAttachedTo(
+    stripe: Stripe,
+    paymentMethodId: string,
+    customerId: string,
+  ): Promise<boolean> {
+    try {
+      return ownerOf(await stripe.paymentMethods.retrieve(paymentMethodId)) === customerId;
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * Every card saved on the customer, read page by page. Throws if any page can't be read, so a caller
+   * never acts on part of the list.
+   */
+  private async listCards(stripe: Stripe, customerId: string): Promise<Stripe.PaymentMethod[]> {
+    const cards: Stripe.PaymentMethod[] = [];
+    let startingAfter: string | undefined;
+
+    for (;;) {
+      const page = await stripe.paymentMethods.list({
+        customer: customerId,
+        type: "card",
+        limit: CARDS_PAGE_SIZE,
+        ...(startingAfter ? { starting_after: startingAfter } : {}),
+      });
+
+      cards.push(...page.data);
+      const last = page.data.at(-1);
+
+      if (!page.has_more || !last) return cards;
+      startingAfter = last.id;
+    }
   }
 
   private async resolve(context: Context): Promise<{
