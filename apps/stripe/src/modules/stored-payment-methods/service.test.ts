@@ -58,6 +58,97 @@ describe("StoredPaymentMethodsService", () => {
     );
   });
 
+  describe("starting a card setup", () => {
+    const consented = { ...context, data: { savePaymentMethodConsent: true } };
+    const issuedAt = "2026-08-11T12:00:00Z";
+
+    beforeEach(() => {
+      vi.spyOn(customerRepo, "get").mockResolvedValue(null);
+      vi.spyOn(customerRepo, "put").mockResolvedValue();
+      stripe.customers.create.mockReset().mockResolvedValue({ id: "cus_123" });
+      stripe.setupIntents.create
+        .mockReset()
+        .mockResolvedValue({ id: "seti_123", client_secret: "seti_secret" });
+    });
+
+    it.each([
+      ["missing", undefined],
+      ["null", null],
+      ["empty", ""],
+      ["blank", "   "],
+      ["not a date", "not-a-date"],
+    ])("refuses a setup whose issuedAt is %s before touching Stripe", async (_name, value) => {
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(
+        service.initializeMethod({ ...consented, issuedAt: value as string | null | undefined }),
+      ).resolves.toStrictEqual({
+        result: "FAILED_TO_TOKENIZE",
+        error: "Saleor sent no issuance time for this card setup",
+      });
+      expect(stripe.customers.create).not.toHaveBeenCalled();
+      expect(stripe.setupIntents.create).not.toHaveBeenCalled();
+      expect(customerRepo.get).not.toHaveBeenCalled();
+    });
+
+    it("asks for consent before it looks at the issuance time", async () => {
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.initializeMethod({ ...context, data: {} })).resolves.toStrictEqual({
+        result: "FAILED_TO_TOKENIZE",
+        error: "Explicit saved-payment consent is required",
+      });
+    });
+
+    it("sends the same key and parameters when Saleor repeats a setup", async () => {
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await service.initializeMethod({ ...consented, issuedAt });
+      await service.initializeMethod({ ...consented, issuedAt });
+
+      expect(stripe.setupIntents.create).toHaveBeenCalledTimes(2);
+      const [first, second] = stripe.setupIntents.create.mock.calls;
+
+      expect(first![1].idempotencyKey).toMatch(/^opie_/);
+      expect(second![1]).toStrictEqual(first![1]);
+      expect(second![0]).toStrictEqual(first![0]);
+      expect(first![0].metadata.consent_recorded_at).toBe(issuedAt);
+    });
+
+    it("sends a different key for a different issuance time", async () => {
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await service.initializeMethod({ ...consented, issuedAt });
+      await service.initializeMethod({ ...consented, issuedAt: "2026-08-11T12:00:01Z" });
+
+      const [first, second] = stripe.setupIntents.create.mock.calls;
+
+      expect(second![1].idempotencyKey).not.toBe(first![1].idempotencyKey);
+    });
+  });
+
+  describe("finishing a card setup", () => {
+    it.each([
+      ["requires_payment_method", "FAILED_TO_TOKENIZE"],
+      ["canceled", "FAILED_TO_TOKENIZE"],
+      ["processing", "PENDING"],
+    ])("answers %s as %s", async (status, result) => {
+      vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
+      stripe.setupIntents.retrieve.mockResolvedValue({
+        id: "seti_123",
+        customer: "cus_123",
+        status,
+        payment_method: null,
+      });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(
+        service.processMethod({ ...context, setupIntentId: "seti_123" }),
+      ).resolves.toMatchObject({ result });
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+  });
+
   it("returns only display-safe card fields", async () => {
     vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     stripe.paymentMethods.list.mockResolvedValue({

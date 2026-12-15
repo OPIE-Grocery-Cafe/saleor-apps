@@ -61,6 +61,19 @@ export class StoredPaymentMethodsService {
     if (consent?.savePaymentMethodConsent !== true) {
       return { result: "FAILED_TO_TOKENIZE", error: "Explicit saved-payment consent is required" };
     }
+    /*
+     * Saleor's issuance time names this card setup: it is the consent time and, with the user, the
+     * idempotency key. Without a time that Saleor sent, a retry would make a second SetupIntent
+     * (or a key shared by unrelated setups), so nothing is created.
+     */
+    const issuedAt = context.issuedAt;
+
+    if (typeof issuedAt !== "string" || !issuedAt.trim() || Number.isNaN(Date.parse(issuedAt))) {
+      return {
+        result: "FAILED_TO_TOKENIZE",
+        error: "Saleor sent no issuance time for this card setup",
+      };
+    }
     const { stripe, config, access } = await this.resolve(context);
     const customerId = await this.ensureCustomer(stripe, access, context.user);
     const setupIntent = await stripe.setupIntents.create(
@@ -73,14 +86,12 @@ export class StoredPaymentMethodsService {
           saleor_api_url: context.saleorApiUrl,
           saleor_app_id: context.appId,
           consent_recorded: "true",
-          consent_recorded_at: context.issuedAt ?? new Date().toISOString(),
+          consent_recorded_at: issuedAt,
         },
       },
       {
         idempotencyKey: this.idempotencyKey(
-          `setup:${context.saleorApiUrl}:${context.appId}:${context.user.id}:${
-            context.issuedAt ?? "retry"
-          }`,
+          `setup:${context.saleorApiUrl}:${context.appId}:${context.user.id}:${issuedAt}`,
         ),
       },
     );
