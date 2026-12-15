@@ -39,6 +39,21 @@ const AlreadyReportedError = BaseError.subclass("TransactionEventReporter.Alread
   },
 });
 
+/**
+ * Saleor refused the report with ALREADY_EXISTS: a transaction event of this type is already on the
+ * transaction, but not this one (`alreadyProcessed` is the answer for a repeat of the same event).
+ * For an authorization it means Saleor holds a different AUTHORIZATION_SUCCESS than the one Stripe
+ * reports now, which a person has to look at.
+ */
+const AuthorizationConflictError = BaseError.subclass(
+  "TransactionEventReporter.AuthorizationConflictError",
+  {
+    props: {
+      _internalName: "TransactionEventReporter.AuthorizationConflictError",
+    },
+  },
+);
+
 const GraphqlError = BaseError.subclass("TransactionEventReporter.GraphqlError", {
   props: {
     _internalName: "TransactionEventReporter.GraphqlError",
@@ -59,6 +74,7 @@ const ServerError = BaseError.subclass("TransactionEventReporter.ServerError", {
 
 export const TransactionEventReporterErrors = {
   AlreadyReportedError,
+  AuthorizationConflictError,
   GraphqlError,
   UnhandledError,
   ServerError,
@@ -117,7 +133,7 @@ export class TransactionEventReporter implements ITransactionEventReporter {
         if (hasMoreThanOneError) {
           this.logger.warn(
             "TransactionEventReport mutation has more than one GraphQL error - handling the first one",
-            mutationErrors,
+            { codes: mutationErrors.map((error) => error.code), errors: mutationErrors },
           );
         }
         const mutationError = mutationErrors[0];
@@ -125,9 +141,12 @@ export class TransactionEventReporter implements ITransactionEventReporter {
         switch (mutationError.code) {
           case "ALREADY_EXISTS": {
             return err(
-              new AlreadyReportedError("Event already reported", {
-                cause: BaseError.normalize(mutationError),
-              }),
+              new AuthorizationConflictError(
+                "Saleor already has a transaction event of this type",
+                {
+                  cause: BaseError.normalize(mutationError),
+                },
+              ),
             );
           }
           case "GRAPHQL_ERROR": {

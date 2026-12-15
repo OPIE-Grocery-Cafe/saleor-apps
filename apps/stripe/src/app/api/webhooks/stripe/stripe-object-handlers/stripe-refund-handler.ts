@@ -21,7 +21,14 @@ import {
 
 import { TransactionEventReportVariablesResolver } from "../transaction-event-report-variables-resolver";
 
-export type StripeChargeHandlerSupportedEvents = Stripe.ChargeRefundUpdatedEvent;
+/*
+ * Stripe sends a refund's update as `charge.refund.updated` (what the webhook endpoint subscribes to)
+ * and, on newer API versions, as `refund.updated` too. Both carry the same Refund object, and Saleor
+ * reports either the same way, so a refund delivered as both is reported once (Saleor's duplicate check).
+ */
+export type StripeChargeHandlerSupportedEvents =
+  | Stripe.ChargeRefundUpdatedEvent
+  | Stripe.RefundUpdatedEvent;
 
 type PossibleErrors =
   | InstanceType<
@@ -110,7 +117,7 @@ export class StripeRefundHandler {
   private checkIfEventIsSupported(
     event: Stripe.Event,
   ): event is StripeChargeHandlerSupportedEvents {
-    return event.type === "charge.refund.updated";
+    return event.type === "charge.refund.updated" || event.type === "refund.updated";
   }
 
   async processRefundEvent({
@@ -158,7 +165,8 @@ export class StripeRefundHandler {
     const refundId = createStripeRefundId(event.data.object.id);
 
     switch (event.type) {
-      case "charge.refund.updated": {
+      case "charge.refund.updated":
+      case "refund.updated": {
         return ok(
           new TransactionEventReportVariablesResolver({
             transactionResult: mapRefundStatusToTransactionResult(

@@ -501,6 +501,26 @@ export class StripeWebhookUseCase {
           continue;
         }
 
+        if (
+          reportResult.error instanceof TransactionEventReporterErrors.AuthorizationConflictError
+        ) {
+          /*
+           * Saleor already holds a transaction event of this type, and it is not this one. Stripe is
+           * answered 200: a redelivery would be refused the same way, and nothing is adjusted by
+           * itself. A person compares the transaction with the PaymentIntent.
+           */
+          this.logger.error("Saleor refused a second authorization for the transaction", {
+            ...reported,
+            saleorTransactionId: report.saleorTransactionId,
+            pspReference: report.stripeObjectId,
+            stripeEventId: event.value.id,
+            stripeEventType: event.value.type,
+            error: reportResult.error,
+          });
+
+          continue;
+        }
+
         this.logger.error("Failed to report transaction event", {
           ...reported,
           error: reportResult.error,

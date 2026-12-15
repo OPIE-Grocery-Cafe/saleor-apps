@@ -7,6 +7,7 @@ import { mockedStripeRefundId } from "@/__tests__/mocks/mocked-stripe-refund-id"
 import { MockedTransactionRecorder } from "@/__tests__/mocks/mocked-transaction-recorder";
 import { mockedSaleorApiUrl } from "@/__tests__/mocks/saleor-api-url";
 import { getMockedChargeRefundUpdatedEvent } from "@/__tests__/mocks/stripe-events/mocked-charge-refund-updated";
+import { getMockedRefundUpdatedEvent } from "@/__tests__/mocks/stripe-events/mocked-refund-updated";
 import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-flow";
 
 import { StripeRefundHandler } from "./stripe-refund-handler";
@@ -30,6 +31,37 @@ describe("StripeRefundHandler", () => {
       });
 
       expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeRefundHandler.NotSupportedEventError);
+    });
+
+    describe("refund.updated", () => {
+      it.each(["succeeded", "failed", "pending"] as const)(
+        "reports a %s refund exactly as charge.refund.updated does",
+        async (status) => {
+          const transactionRecorder = new MockedTransactionRecorder();
+
+          transactionRecorder.transactions = {
+            [mockedStripePaymentIntentId]: getMockedRecordedTransaction(),
+          };
+          const process = async (event: Stripe.Event) =>
+            (
+              await new StripeRefundHandler().processRefundEvent({
+                event,
+                transactionRecorder,
+                appId: "appId",
+                saleorApiUrl: mockedSaleorApiUrl,
+                stripeEnv: "LIVE",
+              })
+            )
+              ._unsafeUnwrap()
+              .resolveEventReportVariables();
+
+          const updated = await process(getMockedRefundUpdatedEvent({ status }));
+          const chargeUpdated = await process(getMockedChargeRefundUpdatedEvent({ status }));
+
+          expect(updated).toStrictEqual(chargeUpdated);
+          expect(updated.pspReference).toBe(mockedStripeRefundId);
+        },
+      );
     });
 
     describe("charge.refund.updated", () => {
