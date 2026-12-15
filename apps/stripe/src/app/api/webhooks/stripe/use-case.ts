@@ -37,6 +37,7 @@ import {
   type PossibleStripeWebhookErrorResponses,
   type PossibleStripeWebhookSuccessResponses,
   StripeWebhookAppIsNotConfiguredResponse,
+  StripeWebhookIgnoredObjectResponse,
   StripeWebhookMalformedRequestResponse,
   StripeWebhookSeverErrorResponse,
   StripeWebhookSuccessResponse,
@@ -53,6 +54,7 @@ type SaleorTransactionEventReporterFactory = (authData: AuthData) => ITransactio
 type ProblemReporterFactory = (authData: AuthData) => StripeProblemReporter;
 
 const ObjectMetadataMissingError = BaseError.subclass("ObjectMetadataMissingError");
+const UnsupportedObjectError = BaseError.subclass("UnsupportedObjectError");
 
 export class StripeWebhookUseCase {
   private appConfigRepo: AppConfigRepo;
@@ -210,7 +212,11 @@ export class StripeWebhookUseCase {
       }
 
       default: {
-        throw new BaseError(`Support for object ${event.data.object.object} not implemented`);
+        return err(
+          new UnsupportedObjectError(
+            `Support for object ${event.data.object.object} not implemented`,
+          ),
+        );
       }
     }
   }
@@ -389,11 +395,34 @@ export class StripeWebhookUseCase {
     });
 
     if (processingResult.isErr()) {
-      /**
-       * This is technically not an error, so we catch it here without the error log.
+      /*
+       * Verified events this installation has nothing to do with are acknowledged with 200, so Stripe
+       * does not retry them for days and disable the endpoint (D-301).
        */
       if (processingResult.error instanceof ObjectMetadataMissingError) {
-        return err(new ObjectCreatedOutsideOfSaleorResponse());
+        this.logger.info("Ignored Stripe event for an object not created by this installation", {
+          reason: processingResult.error.message,
+          eventType: event.value.type,
+          eventId: event.value.id,
+        });
+
+        return ok(new ObjectCreatedOutsideOfSaleorResponse());
+      }
+
+      if (processingResult.error instanceof UnsupportedObjectError) {
+        const objectType = event.value.data.object.object;
+        const eventType = event.value.type;
+
+        this.logger.warn(
+          `Ignored Stripe event ${eventType} for unhandled object type ${objectType}`,
+          {
+            objectType,
+            eventType,
+            eventId: event.value.id,
+          },
+        );
+
+        return ok(new StripeWebhookIgnoredObjectResponse());
       }
 
       this.logger.error("Failed to process event", {

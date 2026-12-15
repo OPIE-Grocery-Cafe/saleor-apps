@@ -343,6 +343,107 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
         ["CANCEL_SUCCESS", 0.75],
       ]);
     });
+
+    it("on redelivery after only the charge was reported, Saleor receives only the release", async () => {
+      // Saleor's side: event types it has stored, keyed like its idempotency check.
+      const saleorEvents = new Set<string>();
+      let saleorDown = true;
+
+      mockEventReporter.reportTransactionEvent.mockImplementation(async (input) => {
+        const key = `${input.type}:${input.amount.amount}`;
+
+        if (saleorEvents.has(key)) {
+          return err(
+            new TransactionEventReporterErrors.AlreadyReportedError("Event already reported"),
+          );
+        }
+
+        if (input.type === "CANCEL_SUCCESS" && saleorDown) {
+          return err(new TransactionEventReporterErrors.ServerError("Saleor is down"));
+        }
+
+        saleorEvents.add(key);
+
+        return ok({ createdEventId: key });
+      });
+
+      capturedBelowAuthorization();
+
+      const firstDelivery = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(firstDelivery._unsafeUnwrapErr().getResponse().status).toBe(500);
+      expect([...saleorEvents]).toStrictEqual(["CHARGE_SUCCESS:17.03"]);
+
+      saleorDown = false;
+      capturedBelowAuthorization();
+      vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
+        ok({ payment_method: mockedStripeCardPaymentMethod }),
+      );
+
+      const redelivery = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(redelivery._unsafeUnwrap().getResponse().status).toBe(200);
+      // The charge was skipped as already reported; only the release was newly created.
+      expect([...saleorEvents]).toStrictEqual(["CHARGE_SUCCESS:17.03", "CANCEL_SUCCESS:0.75"]);
+      expect(reported()).toStrictEqual([
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+      ]);
+    });
+  });
+
+  it("answers 200 to an older PaymentIntent event delivered after a newer one was already reported", async () => {
+    // Stripe does not guarantee order: payment_intent.processing arrives after payment_intent.succeeded.
+    const event = getMockedPaymentIntentProcessingEvent();
+    const stripePiId = createStripePaymentIntentId(event.data.object.id);
+
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+    mockTransactionRecorder.transactions = {
+      [stripePiId]: new RecordedTransaction({
+        saleorTransactionId: mockedSaleorTransactionId,
+        stripePaymentIntentId: stripePiId,
+        saleorTransactionFlow: createSaleorTransactionFlow("CHARGE"),
+        resolvedTransactionFlow: createResolvedTransactionFlow("CHARGE"),
+        selectedPaymentMethod: "card",
+        saleorSchemaVersion: mockedSaleorSchemaVersionSupportingPaymentMethodDetails,
+      }),
+    };
+    // The recorder already holds the newer succeeded status, so this one is stale.
+    const recordStatusSpy = vi
+      .spyOn(mockTransactionRecorder, "recordStatus")
+      .mockResolvedValueOnce(ok("stale" as const));
+
+    mockEventReporter.reportTransactionEvent.mockReset();
+    mockEventReporter.reportTransactionEvent.mockImplementationOnce(async () =>
+      ok({ createdEventId: "OLDER_EVENT_ID" }),
+    );
+
+    const result = await instance.execute({
+      rawBody: "TEST BODY",
+      signatureHeader: "SIGNATURE",
+      webhookParams: webhookParams,
+    });
+
+    expect(recordStatusSpy).toHaveBeenCalledOnce();
+    expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+    expect(result._unsafeUnwrap().getResponse().status).toBe(200);
+    // Reported with its own (older) time, so Saleor orders it before the newer event.
+    expect(mockEventReporter.reportTransactionEvent).toHaveBeenCalledOnce();
+    expect(
+      new Date(
+        vi.mocked(mockEventReporter.reportTransactionEvent).mock.calls[0][0].time as string,
+      ).getTime(),
+    ).toBe(new Date(event.created * 1000).getTime());
   });
 });
 
@@ -1360,7 +1461,7 @@ describe("StripeWebhookUseCase - handling events without metadata created by Sal
     });
   });
 
-  it("Returns 400 to Stripe if metadata is missing for payment_intent.succeeded event", async () => {
+  it("Acknowledges with 200 a payment_intent.succeeded event without Saleor metadata", async () => {
     const event = getMockedPaymentIntentSucceededEvent();
 
     event.data.object.metadata = {};
@@ -1373,17 +1474,17 @@ describe("StripeWebhookUseCase - handling events without metadata created by Sal
       webhookParams: webhookParams,
     });
 
-    expect(result._unsafeUnwrapErr()).toMatchInlineSnapshot(`
+    expect(result._unsafeUnwrap()).toMatchInlineSnapshot(`
       ObjectCreatedOutsideOfSaleorResponse {
         "message": "Object created outside of Saleor is not processable",
-        "statusCode": 400,
+        "statusCode": 200,
       }
     `);
 
     expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
   });
 
-  it("Returns 400 to Stripe if metadata is missing for charge.refund.updated event", async () => {
+  it("Acknowledges with 200 a charge.refund.updated event without Saleor metadata", async () => {
     const event = getMockedChargeRefundUpdatedEvent();
 
     event.data.object.metadata = {};
@@ -1396,10 +1497,10 @@ describe("StripeWebhookUseCase - handling events without metadata created by Sal
       webhookParams: webhookParams,
     });
 
-    expect(result._unsafeUnwrapErr()).toMatchInlineSnapshot(`
+    expect(result._unsafeUnwrap()).toMatchInlineSnapshot(`
       ObjectCreatedOutsideOfSaleorResponse {
         "message": "Object created outside of Saleor is not processable",
-        "statusCode": 400,
+        "statusCode": 200,
       }
     `);
 
