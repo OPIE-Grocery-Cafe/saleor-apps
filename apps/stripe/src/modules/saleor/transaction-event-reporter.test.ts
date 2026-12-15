@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { mockedSaleorTransactionId } from "@/__tests__/mocks/constants";
 import { mockedGraphqlClient } from "@/__tests__/mocks/graphql-client";
@@ -10,7 +10,17 @@ import {
 } from "@/modules/saleor/transaction-event-reporter";
 import { generatePaymentIntentStripeDashboardUrl } from "@/modules/stripe/generate-stripe-dashboard-urls";
 
+const mocks = vi.hoisted(() => ({
+  logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock("@/lib/logger", () => ({ createLogger: () => mocks.logger }));
+
 describe("TransactionEventReporter", () => {
+  beforeEach(() => {
+    Object.values(mocks.logger).forEach((mock) => mock.mockClear());
+  });
+
   const instance = new TransactionEventReporter({
     graphqlClient: mockedGraphqlClient,
   });
@@ -111,6 +121,11 @@ describe("TransactionEventReporter", () => {
 
     expect(error).toBeInstanceOf(TransactionEventReporterErrors.GraphqlError);
     expect(error).not.toBeInstanceOf(TransactionEventReporterErrors.AuthorizationConflictError);
+    expect(mocks.logger.warn).toHaveBeenCalledOnce();
+    expect(mocks.logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("more than one"),
+      expect.objectContaining({ codes: ["GRAPHQL_ERROR", "ALREADY_EXISTS"] }),
+    );
   });
 
   it("returns event id in case of success", async () => {

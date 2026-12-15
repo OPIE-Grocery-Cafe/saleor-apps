@@ -326,6 +326,38 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
       ]);
     });
 
+    it("keeps reporting the rest of the event after a conflict", async () => {
+      capturedBelowAuthorization();
+      loggerMock.error.mockClear();
+      mockEventReporter.reportTransactionEvent
+        .mockImplementationOnce(async () =>
+          err(new TransactionEventReporterErrors.AuthorizationConflictError("conflict")),
+        )
+        .mockImplementationOnce(async () => ok({ createdEventId: "RELEASE_EVENT_ID" }));
+
+      const result = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+      // The release after the conflict is still reported, and nothing adjusts the authorization.
+      expect(reported()).toStrictEqual([
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+      ]);
+      expect(loggerMock.error).toHaveBeenCalledTimes(1);
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        "Saleor refused a second authorization for the transaction",
+        expect.objectContaining({
+          pspReference: createStripePaymentIntentId(
+            getMockedPaymentIntentSucceededEvent().data.object.id,
+          ),
+        }),
+      );
+    });
+
     it("answers 500 when the release can't be reported, so Stripe sends the event again", async () => {
       capturedBelowAuthorization();
       mockEventReporter.reportTransactionEvent
@@ -1589,27 +1621,6 @@ describe("StripeWebhookUseCase - Saleor's answer to a report that conflicts or r
     );
     expect(loggerMock.info).not.toHaveBeenCalledWith(
       "Transaction event already reported",
-      expect.anything(),
-    );
-  });
-
-  it("keeps reporting the rest of the event after a conflict", async () => {
-    const event = getMockedPaymentIntentSucceededEvent();
-    const piId = createStripePaymentIntentId(event.data.object.id);
-
-    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
-    mockTransactionRecorder.transactions = { [piId]: record("AUTHORIZATION", piId) };
-    mockEventReporter.reportTransactionEvent
-      .mockImplementationOnce(async () =>
-        err(new TransactionEventReporterErrors.AuthorizationConflictError("conflict")),
-      )
-      .mockImplementation(async () => ok({ createdEventId: "TEST_EVENT_ID" }));
-
-    const result = await execute();
-
-    expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
-    expect(loggerMock.error).toHaveBeenCalledWith(
-      "Saleor refused a second authorization for the transaction",
       expect.anything(),
     );
   });
