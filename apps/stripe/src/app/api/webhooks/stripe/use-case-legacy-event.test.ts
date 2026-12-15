@@ -92,7 +92,7 @@ describe("StripeWebhookUseCase - Legacy event cases", () => {
   } satisfies IStripePaymentIntentsApiFactory;
 
   beforeEach(() => {
-    vi.spyOn(webhookManager, "removeWebhook");
+    vi.spyOn(webhookManager, "removeWebhook").mockImplementation(async () => ok(null));
 
     mockApl.get.mockImplementation(async () => {
       return { ...mockAuthData, appId: "different-app-id" };
