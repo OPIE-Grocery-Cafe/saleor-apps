@@ -109,6 +109,53 @@ describe("StripePaymentIntentHandler", () => {
       expect(result.isOk()).toBe(true);
     });
 
+    it.each([
+      { minor: 21, supported: false, unavailable: false },
+      { minor: 22, supported: true, unavailable: false },
+      { minor: 23, supported: true, unavailable: false },
+      { minor: 23, supported: true, unavailable: true },
+    ])(
+      "keeps authorization success on Saleor 3.$minor with the card lookup unavailable=$unavailable",
+      async ({ minor, supported, unavailable }) => {
+        const recorder = new MockedTransactionRecorder();
+
+        recorder.transactions = {
+          [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+            resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+            saleorSchemaVersion: [3, minor],
+          }),
+        };
+        const getIntent = vi
+          .spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent")
+          .mockResolvedValue(
+            unavailable
+              ? err(new Error("lookup failed"))
+              : ok({ payment_method: mockedStripeCardPaymentMethod }),
+          );
+        const result = await new StripePaymentIntentHandler().processPaymentIntentEvent({
+          event: getMockedPaymentIntentAmountCapturableUpdatedEvent(),
+          transactionRecorder: recorder,
+          appId: "appId",
+          saleorApiUrl: mockedSaleorApiUrl,
+          stripeEnv: "TEST",
+          stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+        });
+        const [report] = result._unsafeUnwrap();
+        const variables = report.resolveEventReportVariables();
+
+        expect(variables.type).toBe("AUTHORIZATION_SUCCESS");
+        expect(getIntent).toHaveBeenCalledTimes(supported ? 1 : 0);
+        if (supported && !unavailable) {
+          expect(variables.saleorPaymentMethodDetailsInput?.card).toMatchObject({
+            brand: "visa",
+            lastDigits: "4242",
+          });
+        } else {
+          expect(variables.saleorPaymentMethodDetailsInput).toBeNull();
+        }
+      },
+    );
+
     describe("type: payment_intent.succeeded", () => {
       it.each([
         createResolvedTransactionFlow("AUTHORIZATION"),
@@ -175,6 +222,7 @@ describe("StripePaymentIntentHandler", () => {
         mockTransactionRecorder.transactions = {
           [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
             resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
+            saleorSchemaVersion: [3, 23],
           }),
         };
         vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
@@ -209,6 +257,10 @@ describe("StripePaymentIntentHandler", () => {
             amount: expect.objectContaining({ amount: 17.03, currency: "USD" }),
           }),
         );
+        expect(charge.saleorPaymentMethodDetailsInput?.card).toMatchObject({
+          brand: "visa",
+          lastDigits: "4242",
+        });
         expect(released).toStrictEqual(
           expect.objectContaining({
             type: "CANCEL_SUCCESS",

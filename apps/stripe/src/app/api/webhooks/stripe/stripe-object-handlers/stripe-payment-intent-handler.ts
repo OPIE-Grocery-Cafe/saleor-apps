@@ -58,7 +58,8 @@ type PossibleErrors =
  * Saleor 3.22 introduced the `paymentMethodDetails` field in the Transaction API.
  * See: https://github.com/saleor/saleor/releases/tag/3.22.0
  */
-const PAYMENT_METHOD_DETAILS_MIN_VERSION = "3.22";
+// A bare "3.22" excludes later minor versions, including Saleor 3.23.
+const PAYMENT_METHOD_DETAILS_RANGE = ">=3.22 <4";
 
 export class StripePaymentIntentHandler {
   static NotSupportedEventError = BaseError.subclass("NotSupportedEventError", {
@@ -136,7 +137,7 @@ export class StripePaymentIntentHandler {
   private checkIfSaleorSupportsPaymentMethodDetails(
     saleorSchemaVersion: SaleorSchemaVersion,
   ): boolean {
-    const validator = new SaleorVersionCompatibilityValidator(PAYMENT_METHOD_DETAILS_MIN_VERSION);
+    const validator = new SaleorVersionCompatibilityValidator(PAYMENT_METHOD_DETAILS_RANGE);
 
     return validator.isSaleorCompatible(saleorSchemaVersion);
   }
