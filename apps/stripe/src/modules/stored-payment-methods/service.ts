@@ -294,6 +294,7 @@ export class StoredPaymentMethodsService {
    */
   private async listCards(stripe: Stripe, customerId: string): Promise<Stripe.PaymentMethod[]> {
     const cards: Stripe.PaymentMethod[] = [];
+    const cursors = new Set<string>();
     let startingAfter: string | undefined;
 
     for (;;) {
@@ -307,7 +308,11 @@ export class StoredPaymentMethodsService {
       cards.push(...page.data);
       const last = page.data.at(-1);
 
-      if (!page.has_more || !last) return cards;
+      if (!page.has_more) return cards;
+      if (!last?.id || cursors.has(last.id)) {
+        throw new Error("Stripe returned a card page without a new cursor");
+      }
+      cursors.add(last.id);
       startingAfter = last.id;
     }
   }

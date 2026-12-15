@@ -369,6 +369,23 @@ describe("StoredPaymentMethodsService", () => {
       expect(stripe.paymentMethods.detach).toHaveBeenCalledWith("pm_151");
     });
 
+    it.each([[], [card(1, "fp_dup")]])(
+      "does not act on an incomplete list if the cursor stalls (case %#)",
+      async (...copies) => {
+        savedNewCard();
+        stripe.paymentMethods.list
+          .mockResolvedValueOnce({ data: [card(1, "fp_dup")], has_more: true })
+          .mockResolvedValueOnce({ data: copies, has_more: true });
+        const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+        await expect(
+          service.processMethod({ ...context, setupIntentId: "seti_new" }),
+        ).resolves.toStrictEqual({ id: "pm_new", result: "SUCCESSFULLY_TOKENIZED" });
+        expect(stripe.paymentMethods.list).toHaveBeenCalledTimes(2);
+        expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+      },
+    );
+
     it("detaches nothing when the second page can't be read", async () => {
       savedNewCard();
       stripe.paymentMethods.list
