@@ -631,6 +631,70 @@ describe("StripePaymentIntentHandler", () => {
       });
     });
 
+    describe("card details by Saleor version", () => {
+      const card = {
+        card: { brand: "visa", expMonth: 12, expYear: 2025, lastDigits: "4242", name: "Visa" },
+      };
+
+      it.each([
+        {
+          version: "3.22",
+          saleorSchemaVersion: [3, 22] as const,
+          sends: "the card",
+          expected: card,
+        },
+        {
+          version: "3.23",
+          saleorSchemaVersion: [3, 23] as const,
+          sends: "the card",
+          expected: card,
+        },
+        { version: "4.0", saleorSchemaVersion: [4, 0] as const, sends: "the card", expected: card },
+        {
+          version: "3.21",
+          saleorSchemaVersion: [3, 21] as const,
+          sends: "no card",
+          expected: null,
+        },
+      ])(
+        "reports $sends on the authorization and the charge for Saleor $version",
+        async ({ saleorSchemaVersion, expected }) => {
+          const mockTransactionRecorder = new MockedTransactionRecorder();
+
+          mockTransactionRecorder.transactions = {
+            [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+              saleorSchemaVersion: [...saleorSchemaVersion],
+            }),
+          };
+          vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockResolvedValue(
+            ok({ payment_method: mockedStripeCardPaymentMethod } as Stripe.PaymentIntent),
+          );
+
+          const handler = new StripePaymentIntentHandler();
+          const authorized = getMockedPaymentIntentAmountCapturableUpdatedEvent();
+          const charged = getMockedPaymentIntentSucceededEvent();
+
+          charged.data.object.amount_received = charged.data.object.amount;
+
+          for (const event of [authorized, charged]) {
+            const result = await handler.processPaymentIntentEvent({
+              event,
+              transactionRecorder: mockTransactionRecorder,
+              appId: "appId",
+              saleorApiUrl: mockedSaleorApiUrl,
+              stripeEnv: "LIVE",
+              stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+            });
+
+            expect(
+              result._unsafeUnwrap()[0].resolveEventReportVariables()
+                .saleorPaymentMethodDetailsInput,
+            ).toStrictEqual(expected);
+          }
+        },
+      );
+    });
+
     describe("type: payment_intent.canceled", () => {
       it.each([
         {
