@@ -55,6 +55,7 @@ type ProblemReporterFactory = (authData: AuthData) => StripeProblemReporter;
 
 const ObjectMetadataMissingError = BaseError.subclass("ObjectMetadataMissingError");
 const UnsupportedObjectError = BaseError.subclass("UnsupportedObjectError");
+const LegacyWebhookSignatureError = BaseError.subclass("LegacyWebhookSignatureError");
 
 export class StripeWebhookUseCase {
   private appConfigRepo: AppConfigRepo;
@@ -230,8 +231,18 @@ export class StripeWebhookUseCase {
    *
    * At this point we detect an old webhook because it has different appId in URL (from previous installation).
    * Now we can use that to fetch old config from DB and remove the webhook.
+   * The webhook is removed only after the event verifies with the old config's own signing secret,
+   * so a request to the old URL that Stripe did not sign removes nothing.
    */
-  private async processLegacyWebhook(webhookParams: WebhookParams) {
+  private async processLegacyWebhook({
+    rawBody,
+    signatureHeader,
+    webhookParams,
+  }: {
+    rawBody: string;
+    signatureHeader: string;
+    webhookParams: WebhookParams;
+  }) {
     const legacyConfig = await this.appConfigRepo.getStripeConfig({
       configId: webhookParams.configurationId,
       // Use app ID from webhook, not AuthData, so we have it frozen in time
@@ -260,6 +271,25 @@ export class StripeWebhookUseCase {
       this.logger.error("Legacy config is empty, this requires manual cleanup");
 
       return err(new BaseError("Legacy config is empty"));
+    }
+
+    const legacyEventVerifier = this.webhookEventVerifyFactory(
+      StripeClient.createFromRestrictedKey(legacyConfig.value.restrictedKey),
+    );
+
+    const legacyEvent = legacyEventVerifier.verifyEvent({
+      rawBody,
+      webhookSecret: legacyConfig.value.webhookSecret,
+      signatureHeader,
+    });
+
+    if (legacyEvent.isErr()) {
+      return err(
+        new LegacyWebhookSignatureError(
+          "Legacy webhook event failed signature verification, webhook was not removed",
+          { cause: legacyEvent.error },
+        ),
+      );
     }
 
     const removalResult = await this.removeStripeWebhook({
@@ -309,12 +339,20 @@ export class StripeWebhookUseCase {
         "Received webhook with different appId than expected. There may be old webhook from uninstalled app. Will try to remove it now.",
       );
 
-      const processingResult = await this.processLegacyWebhook(webhookParams);
+      const processingResult = await this.processLegacyWebhook({
+        rawBody,
+        signatureHeader,
+        webhookParams,
+      });
 
       if (processingResult.isErr()) {
         this.logger.warn("Received legacy webhook but failed to handle removing it", {
           error: processingResult.error,
         });
+
+        if (processingResult.error instanceof LegacyWebhookSignatureError) {
+          return err(new StripeWebhookMalformedRequestResponse());
+        }
 
         return err(new StripeWebhookAppIsNotConfiguredResponse());
       } else {
