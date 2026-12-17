@@ -24,6 +24,7 @@ import { getMockedPaymentIntentPaymentFailedEvent } from "@/__tests__/mocks/stri
 import { getMockedPaymentIntentProcessingEvent } from "@/__tests__/mocks/stripe-events/mocked-payment-intent-processing";
 import { getMockedPaymentIntentRequiresActionEvent } from "@/__tests__/mocks/stripe-events/mocked-payment-intent-requires-action";
 import { getMockedPaymentIntentSucceededEvent } from "@/__tests__/mocks/stripe-events/mocked-payment-intent-succeeded";
+import { getMockedRefundUpdatedEvent } from "@/__tests__/mocks/stripe-events/mocked-refund-updated";
 import { StripeProblemReporter } from "@/modules/app-problems";
 import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-flow";
 import { createSaleorTransactionFlow } from "@/modules/saleor/saleor-transaction-flow";
@@ -58,13 +59,15 @@ vi.mock("@saleor/app-problems", () => ({
   },
 }));
 
+const loggerMock = vi.hoisted(() => ({
+  error: vi.fn(),
+  warn: vi.fn(),
+  info: vi.fn(),
+  debug: vi.fn(),
+}));
+
 vi.mock("@/lib/logger", () => ({
-  createLogger: () => ({
-    error: vi.fn(),
-    warn: vi.fn(),
-    info: vi.fn(),
-    debug: vi.fn(),
-  }),
+  createLogger: () => loggerMock,
 }));
 
 const mockApl = {
@@ -321,6 +324,38 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
         ["CHARGE_SUCCESS", 17.03],
         ["CANCEL_SUCCESS", 0.75],
       ]);
+    });
+
+    it("keeps reporting the rest of the event after a conflict", async () => {
+      capturedBelowAuthorization();
+      loggerMock.error.mockClear();
+      mockEventReporter.reportTransactionEvent
+        .mockImplementationOnce(async () =>
+          err(new TransactionEventReporterErrors.AuthorizationConflictError("conflict")),
+        )
+        .mockImplementationOnce(async () => ok({ createdEventId: "RELEASE_EVENT_ID" }));
+
+      const result = await instance.execute({
+        rawBody: "TEST BODY",
+        signatureHeader: "SIGNATURE",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+      // The release after the conflict is still reported, and nothing adjusts the authorization.
+      expect(reported()).toStrictEqual([
+        ["CHARGE_SUCCESS", 17.03],
+        ["CANCEL_SUCCESS", 0.75],
+      ]);
+      expect(loggerMock.error).toHaveBeenCalledTimes(1);
+      expect(loggerMock.error).toHaveBeenCalledWith(
+        "Saleor refused a second authorization for the transaction",
+        expect.objectContaining({
+          pspReference: createStripePaymentIntentId(
+            getMockedPaymentIntentSucceededEvent().data.object.id,
+          ),
+        }),
+      );
     });
 
     it("answers 500 when the release can't be reported, so Stripe sends the event again", async () => {
@@ -1504,6 +1539,182 @@ describe("StripeWebhookUseCase - handling events without metadata created by Sal
       }
     `);
 
+    expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("StripeWebhookUseCase - Saleor's answer to a report that conflicts or repeats", () => {
+  const record = (resolvedFlow: "AUTHORIZATION" | "CHARGE", pi = mockedStripePaymentIntentId) =>
+    new RecordedTransaction({
+      saleorTransactionId: mockedSaleorTransactionId,
+      stripePaymentIntentId: pi,
+      saleorTransactionFlow: createSaleorTransactionFlow(resolvedFlow),
+      resolvedTransactionFlow: createResolvedTransactionFlow(resolvedFlow),
+      selectedPaymentMethod: "card",
+      saleorSchemaVersion: mockedSaleorSchemaVersionSupportingPaymentMethodDetails,
+    });
+  const execute = () =>
+    instance.execute({
+      rawBody: "TEST BODY",
+      signatureHeader: "SIGNATURE",
+      webhookParams: webhookParams,
+    });
+
+  beforeEach(() => {
+    mockApl.get.mockImplementation(async () => mockAuthData);
+    mockTransactionRecorder.reset();
+    mockEventReporter.reportTransactionEvent.mockReset();
+    eventVerify.verifyEvent.mockReset();
+    loggerMock.error.mockClear();
+    loggerMock.info.mockClear();
+    vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementation(async () =>
+      ok({ payment_method: mockedStripeCardPaymentMethod }),
+    );
+
+    instance = new StripeWebhookUseCase({
+      apl: mockApl,
+      appConfigRepo: mockedAppConfigRepo,
+      webhookEventVerifyFactory: () => eventVerify,
+      transactionEventReporterFactory() {
+        return mockEventReporter;
+      },
+      problemReporterFactory: () => new StripeProblemReporter({} as never),
+      transactionRecorder: mockTransactionRecorder,
+      webhookManager: new StripeWebhookManager(),
+      stripePaymentIntentsApiFactory,
+    });
+  });
+
+  it("answers 200 and logs an authorization conflict when Saleor already has another authorization", async () => {
+    const event = getMockedPaymentIntentAmountCapturableUpdatedEvent();
+    const piId = createStripePaymentIntentId(event.data.object.id);
+
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+    mockTransactionRecorder.transactions = { [piId]: record("AUTHORIZATION", piId) };
+    mockEventReporter.reportTransactionEvent.mockImplementation(async () =>
+      err(
+        new TransactionEventReporterErrors.AuthorizationConflictError(
+          "Saleor already has a transaction event of this type",
+        ),
+      ),
+    );
+
+    const result = await execute();
+
+    expect(result._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+    expect(mockEventReporter.reportTransactionEvent).toHaveBeenCalledOnce();
+    // Nothing adjusts the authorization by itself.
+    expect(
+      vi.mocked(mockEventReporter.reportTransactionEvent).mock.calls.map(([report]) => report.type),
+    ).toStrictEqual(["AUTHORIZATION_SUCCESS"]);
+    expect(loggerMock.error).toHaveBeenCalledTimes(1);
+    expect(loggerMock.error).toHaveBeenCalledWith(
+      "Saleor refused a second authorization for the transaction",
+      expect.objectContaining({
+        saleorTransactionId: mockedSaleorTransactionId,
+        pspReference: piId,
+        stripeEventId: event.id,
+        stripeEventType: "payment_intent.amount_capturable_updated",
+        result: "AUTHORIZATION_SUCCESS",
+        amount: 10,
+      }),
+    );
+    expect(loggerMock.info).not.toHaveBeenCalledWith(
+      "Transaction event already reported",
+      expect.anything(),
+    );
+  });
+
+  it("still answers 500 for a report Saleor failed to take", async () => {
+    const event = getMockedPaymentIntentAmountCapturableUpdatedEvent();
+    const piId = createStripePaymentIntentId(event.data.object.id);
+
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+    mockTransactionRecorder.transactions = { [piId]: record("AUTHORIZATION", piId) };
+    mockEventReporter.reportTransactionEvent.mockImplementation(async () =>
+      err(new TransactionEventReporterErrors.UnhandledError("boom")),
+    );
+
+    expect((await execute())._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
+  });
+
+  it("answers 200 and logs 'already reported' for a repeat Saleor recognises", async () => {
+    const event = getMockedPaymentIntentAmountCapturableUpdatedEvent();
+    const piId = createStripePaymentIntentId(event.data.object.id);
+
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+    mockTransactionRecorder.transactions = { [piId]: record("AUTHORIZATION", piId) };
+    mockEventReporter.reportTransactionEvent.mockImplementation(async () =>
+      err(new TransactionEventReporterErrors.AlreadyReportedError("Event already reported")),
+    );
+
+    expect((await execute())._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+    expect(loggerMock.info).toHaveBeenCalledWith(
+      "Transaction event already reported",
+      expect.anything(),
+    );
+    expect(loggerMock.error).not.toHaveBeenCalled();
+  });
+
+  it("reports a verified refund.updated for a refund of this installation once", async () => {
+    const event = getMockedRefundUpdatedEvent();
+
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+    mockTransactionRecorder.transactions = {
+      [mockedStripePaymentIntentId]: record("CHARGE"),
+    };
+    mockEventReporter.reportTransactionEvent.mockImplementation(async () =>
+      ok({ createdEventId: "TEST_EVENT_ID" }),
+    );
+
+    expect((await execute())._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+    expect(mockEventReporter.reportTransactionEvent).toHaveBeenCalledOnce();
+    expect(mockEventReporter.reportTransactionEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "REFUND_SUCCESS",
+        pspReference: event.data.object.id,
+        transactionId: mockedSaleorTransactionId,
+      }),
+    );
+  });
+
+  it("answers 200 both times when a refund is delivered as charge.refund.updated and refund.updated", async () => {
+    const first = getMockedChargeRefundUpdatedEvent();
+    const second = getMockedRefundUpdatedEvent();
+
+    eventVerify.verifyEvent
+      .mockImplementationOnce(() => ok(first))
+      .mockImplementationOnce(() => ok(second));
+    mockTransactionRecorder.transactions = {
+      [mockedStripePaymentIntentId]: record("CHARGE"),
+    };
+    mockEventReporter.reportTransactionEvent
+      .mockImplementationOnce(async () => ok({ createdEventId: "TEST_EVENT_ID" }))
+      .mockImplementationOnce(async () =>
+        err(new TransactionEventReporterErrors.AlreadyReportedError("Event already reported")),
+      );
+
+    expect((await execute())._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+    expect((await execute())._unsafeUnwrap()).toBeInstanceOf(StripeWebhookSuccessResponse);
+
+    // The same report twice: Saleor's duplicate check absorbs the second.
+    const [[one], [two]] = vi.mocked(mockEventReporter.reportTransactionEvent).mock.calls;
+
+    expect(two).toStrictEqual(one);
+    expect(loggerMock.info).toHaveBeenCalledWith(
+      "Transaction event already reported",
+      expect.anything(),
+    );
+    expect(loggerMock.error).not.toHaveBeenCalled();
+  });
+
+  it("answers 200 to a refund.updated without Saleor metadata, as to charge.refund.updated", async () => {
+    const event = getMockedRefundUpdatedEvent();
+
+    event.data.object.metadata = {};
+    eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+
+    expect((await execute())._unsafeUnwrap()).toMatchObject({ statusCode: 200 });
     expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
   });
 });
