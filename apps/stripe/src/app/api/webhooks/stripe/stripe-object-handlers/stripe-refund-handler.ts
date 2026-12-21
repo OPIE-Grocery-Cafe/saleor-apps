@@ -11,7 +11,7 @@ import {
   type StripePaymentIntentId,
 } from "@/modules/stripe/stripe-payment-intent-id";
 import { createStripeRefundId } from "@/modules/stripe/stripe-refund-id";
-import { createStripeRefundStatus } from "@/modules/stripe/stripe-refund-status";
+import { parseStripeRefundStatus } from "@/modules/stripe/stripe-refund-status";
 import { createTimestampFromStripeEvent } from "@/modules/stripe/stripe-timestamps";
 import { mapRefundStatusToTransactionResult } from "@/modules/transaction-result/map-refund-status-to-transaction-result";
 import {
@@ -163,15 +163,26 @@ export class StripeRefundHandler {
     const { saleorMoney, timestamp } = paramsResult.value;
 
     const refundId = createStripeRefundId(event.data.object.id);
+    /*
+     * A refund without a status the app knows is answered as an error (500), so Stripe retries it
+     * and nothing is reported to Saleor until the status can be read.
+     */
+    const refundStatus = parseStripeRefundStatus(event.data.object.status);
+
+    if (!refundStatus) {
+      return err(
+        new StripeRefundHandler.MalformedEventError(
+          `Refund ${refundId} has no status the app can report`,
+        ),
+      );
+    }
 
     switch (event.type) {
       case "charge.refund.updated":
       case "refund.updated": {
         return ok(
           new TransactionEventReportVariablesResolver({
-            transactionResult: mapRefundStatusToTransactionResult(
-              createStripeRefundStatus(event.data.object.status),
-            ),
+            transactionResult: mapRefundStatusToTransactionResult(refundStatus),
             stripeObjectId: refundId,
             saleorTransactionId: recordedTransactionResult.value.saleorTransactionId,
             saleorMoney,

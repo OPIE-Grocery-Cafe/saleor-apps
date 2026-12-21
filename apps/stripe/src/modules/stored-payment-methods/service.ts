@@ -25,6 +25,29 @@ function ownerOf(method: Stripe.PaymentMethod): string | undefined {
   return typeof method.customer === "string" ? method.customer : method.customer?.id;
 }
 
+type Ownership = { kind: "owned"; id: string } | { kind: "detached" } | { kind: "malformed" };
+
+/**
+ * Who the payment method belongs to, as Stripe answered. `customer: null` is a detached card; a
+ * customer ID, or an expanded (or deleted) customer with one, owns it. Anything else (the field
+ * missing, another type) can't be read, and is never taken as detached.
+ */
+function ownership(method: Stripe.PaymentMethod): Ownership {
+  const customer: unknown = method.customer;
+
+  if (customer === null) return { kind: "detached" };
+  if (typeof customer === "string" && customer) return { kind: "owned", id: customer };
+  if (typeof customer === "object" && customer && "id" in customer) {
+    const { id } = customer;
+
+    if (typeof id === "string" && id) return { kind: "owned", id };
+  }
+
+  return { kind: "malformed" };
+}
+
+const UNREADABLE_CUSTOMER = "Stripe returned the payment method without a readable customer";
+
 function isMissing(error: unknown): boolean {
   return Boolean(
     error && typeof error === "object" && "code" in error && error.code === "resource_missing",
@@ -143,17 +166,28 @@ export class StoredPaymentMethodsService {
    * saves of one card at once keep the later one instead of detaching each other. Every page of the
    * customer's cards is read before the first detach, so a failed read detaches nothing. A copy
    * something else detached in the meantime is skipped. Answers `gone` when the card is no longer
-   * attached to the customer (a newer copy replaced it, or it was removed), and `unknown` when Stripe
-   * can't be read: best effort, the card is saved either way and the failure is logged.
+   * attached to the customer (a newer copy replaced it, it was removed, or Stripe no longer has it),
+   * and `unknown` when Stripe can't be read: best effort, the card is saved either way and the
+   * failure is logged.
    */
   private async detachEarlierCopies(
     stripe: Stripe,
     customerId: string,
     paymentMethodId: string,
   ): Promise<"kept" | "gone" | "unknown"> {
-    try {
-      const saved = await stripe.paymentMethods.retrieve(paymentMethodId);
+    let saved: Stripe.PaymentMethod;
 
+    try {
+      saved = await stripe.paymentMethods.retrieve(paymentMethodId);
+    } catch (error) {
+      // Stripe no longer has the card just saved: it isn't saved.
+      if (isMissing(error)) return "gone";
+      this.logger.warn("Could not read a just-saved card", { error });
+
+      return "unknown";
+    }
+
+    try {
       if (ownerOf(saved) !== customerId) return "gone";
       const fingerprint = saved.card?.fingerprint;
 
@@ -262,11 +296,13 @@ export class StoredPaymentMethodsService {
       if (isMissing(error)) return { result: "SUCCESSFULLY_DELETED" };
       throw error;
     }
-    const methodCustomer = ownerOf(paymentMethod);
+    const owner = ownership(paymentMethod);
 
     // Already detached (an earlier or concurrent removal): the removal's outcome already holds.
-    if (!methodCustomer) return { result: "SUCCESSFULLY_DELETED" };
-    if (methodCustomer !== customerId)
+    if (owner.kind === "detached") return { result: "SUCCESSFULLY_DELETED" };
+    // An answer that doesn't say whose card it is never counts as removed.
+    if (owner.kind === "malformed") throw new Error(UNREADABLE_CUSTOMER);
+    if (owner.id !== customerId)
       return { result: "FAILED_TO_DELETE", error: "Payment method customer mismatch" };
 
     try {
@@ -284,24 +320,30 @@ export class StoredPaymentMethodsService {
 
   /**
    * Answers whether the payment method is still attached to the customer, reading it from Stripe.
-   * A payment method Stripe no longer has is not attached.
+   * A payment method Stripe no longer has is not attached; one returned without a readable
+   * customer throws.
    */
   private async isAttachedTo(
     stripe: Stripe,
     paymentMethodId: string,
     customerId: string,
   ): Promise<boolean> {
+    let owner: Ownership;
+
     try {
-      return ownerOf(await stripe.paymentMethods.retrieve(paymentMethodId)) === customerId;
+      owner = ownership(await stripe.paymentMethods.retrieve(paymentMethodId));
     } catch (error) {
       if (isMissing(error)) return false;
       throw error;
     }
+    if (owner.kind === "malformed") throw new Error(UNREADABLE_CUSTOMER);
+
+    return owner.kind === "owned" && owner.id === customerId;
   }
 
   /**
-   * Every card saved on the customer, read page by page. Throws if any page can't be read, so a caller
-   * never acts on part of the list.
+   * Every card saved on the customer, read page by page. Throws if any page can't be read, or has no
+   * `data` list or boolean `has_more`, so a caller never acts on part of the list.
    */
   private async listCards(stripe: Stripe, customerId: string): Promise<Stripe.PaymentMethod[]> {
     const cards: Stripe.PaymentMethod[] = [];
@@ -316,6 +358,9 @@ export class StoredPaymentMethodsService {
         ...(startingAfter ? { starting_after: startingAfter } : {}),
       });
 
+      if (!Array.isArray(page.data) || typeof page.has_more !== "boolean") {
+        throw new Error("Stripe returned a malformed card page");
+      }
       cards.push(...page.data);
       const last = page.data.at(-1);
 
