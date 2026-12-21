@@ -540,19 +540,29 @@ describe("StoredPaymentMethodsService", () => {
     it("detaches nothing when a page has no data array", async () => {
       savedNewCard();
       stripe.paymentMethods.detach.mockReset();
-      stripe.paymentMethods.list
-        .mockReset()
-        .mockResolvedValueOnce({
-          data: [card(1, "fp_dup"), ...pageOne.data.slice(1)],
-          has_more: true,
-        })
-        .mockResolvedValueOnce({ data: { 0: card(2, "fp_dup") }, has_more: false });
+      /*
+       * The first page holds an earlier copy of the new card. The second page's data is a
+       * string: iterable, so only the array check stops it from reading as an empty last page.
+       */
+      const pages = () =>
+        stripe.paymentMethods.list
+          .mockReset()
+          .mockResolvedValueOnce({
+            data: [card(1, "fp_dup"), ...pageOne.data.slice(1)],
+            has_more: true,
+          })
+          .mockResolvedValueOnce({ data: "pm_002", has_more: false });
       const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
 
+      pages();
       await expect(
         service.processMethod({ ...context, setupIntentId: "seti_new" }),
       ).resolves.toStrictEqual({ id: "pm_new", result: "SUCCESSFULLY_TOKENIZED" });
       expect(stripe.paymentMethods.list).toHaveBeenCalledTimes(2);
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+
+      pages();
+      await expect(service.list(context)).rejects.toThrow("Stripe returned a malformed card page");
       expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
     });
 
