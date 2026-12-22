@@ -14,6 +14,7 @@ import { mockedStripePaymentIntentId } from "@/__tests__/mocks/mocked-stripe-pay
 import { mockedStripePaymentIntentsApi } from "@/__tests__/mocks/mocked-stripe-payment-intents-api";
 import { MockedTransactionRecorder } from "@/__tests__/mocks/mocked-transaction-recorder";
 import { getMockedPaymentIntentSucceededEvent } from "@/__tests__/mocks/stripe-events/mocked-payment-intent-succeeded";
+import { getMockedRefundUpdatedEvent } from "@/__tests__/mocks/stripe-events/mocked-refund-updated";
 import { BaseError } from "@/lib/errors";
 import { StripeProblemReporter } from "@/modules/app-problems";
 import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-flow";
@@ -555,6 +556,24 @@ describe("StripeWebhookUseCase - Error cases", () => {
 
       expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
       expect(result._unsafeUnwrapErr().getResponse().status).toBe(500);
+    });
+
+    it("answers 500 to a refund.updated whose status is null, reporting nothing to Saleor", async () => {
+      const event = getMockedRefundUpdatedEvent();
+
+      event.data.object.status = null;
+      recordChargeTransaction();
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+
+      const result = await instance.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
+      expect(result._unsafeUnwrapErr().statusCode).toBe(500);
+      expect(mockEventReporter.reportTransactionEvent).not.toHaveBeenCalled();
     });
 
     it("answers 200 to a duplicate delivery that Saleor already has", async () => {

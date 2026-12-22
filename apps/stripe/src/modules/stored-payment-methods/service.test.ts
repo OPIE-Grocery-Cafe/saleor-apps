@@ -155,6 +155,7 @@ describe("StoredPaymentMethodsService", () => {
       data: [
         { id: "pm_123", card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2030 } },
       ],
+      has_more: false,
     });
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
 
@@ -280,6 +281,7 @@ describe("StoredPaymentMethodsService", () => {
     });
     stripe.paymentMethods.list.mockResolvedValue({
       data: [{ id: "pm_123", created: 100, card: { fingerprint: "fp_visa" } }],
+      has_more: false,
     });
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
 
@@ -311,6 +313,7 @@ describe("StoredPaymentMethodsService", () => {
         { id: "pm_other", created: 200, card: { fingerprint: "fp_mastercard", last4: "4444" } },
         { id: "pm_old", created: 100, card: { fingerprint: "fp_visa", last4: "4242" } },
       ],
+      has_more: false,
     });
     stripe.paymentMethods.detach.mockReset().mockResolvedValue({ id: "pm_old" });
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
@@ -347,6 +350,7 @@ describe("StoredPaymentMethodsService", () => {
         { id: "pm_second", created: 200, card: { fingerprint: "fp_visa" } },
         { id: "pm_first", created: 100, card: { fingerprint: "fp_visa" } },
       ],
+      has_more: false,
     });
     stripe.paymentMethods.detach.mockReset();
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
@@ -368,6 +372,33 @@ describe("StoredPaymentMethodsService", () => {
       result: "FAILED_TO_TOKENIZE",
       error: "This card is no longer saved",
     });
+  });
+
+  it("answers FAILED_TO_TOKENIZE when Stripe no longer has the just-saved card", async () => {
+    vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
+    stripe.setupIntents.retrieve.mockResolvedValue({
+      id: "seti_gone",
+      customer: "cus_123",
+      status: "succeeded",
+      payment_method: "pm_gone",
+    });
+    stripe.paymentMethods.retrieve
+      .mockReset()
+      .mockRejectedValue(
+        Object.assign(new Error("No such PaymentMethod"), { code: "resource_missing" }),
+      );
+    stripe.paymentMethods.list.mockReset();
+    stripe.paymentMethods.detach.mockReset();
+    const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+    await expect(
+      service.processMethod({ ...context, setupIntentId: "seti_gone" }),
+    ).resolves.toStrictEqual({
+      result: "FAILED_TO_TOKENIZE",
+      error: "This card is no longer saved",
+    });
+    expect(stripe.paymentMethods.list).not.toHaveBeenCalled();
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
   });
 
   it("still reports the saved card when the earlier copies cannot be cleaned up", async () => {
@@ -494,6 +525,58 @@ describe("StoredPaymentMethodsService", () => {
       expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
     });
 
+    it("detaches nothing when a page has no has_more", async () => {
+      savedNewCard();
+      stripe.paymentMethods.detach.mockReset();
+      stripe.paymentMethods.list.mockReset().mockResolvedValueOnce({ data: [card(1, "fp_dup")] });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(
+        service.processMethod({ ...context, setupIntentId: "seti_new" }),
+      ).resolves.toStrictEqual({ id: "pm_new", result: "SUCCESSFULLY_TOKENIZED" });
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+
+    it("detaches nothing when a page has no data array", async () => {
+      savedNewCard();
+      stripe.paymentMethods.detach.mockReset();
+      /*
+       * The first page holds an earlier copy of the new card. The second page's data is a
+       * string: iterable, so only the array check stops it from reading as an empty last page.
+       */
+      const pages = () =>
+        stripe.paymentMethods.list
+          .mockReset()
+          .mockResolvedValueOnce({
+            data: [card(1, "fp_dup"), ...pageOne.data.slice(1)],
+            has_more: true,
+          })
+          .mockResolvedValueOnce({ data: "pm_002", has_more: false });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      pages();
+      await expect(
+        service.processMethod({ ...context, setupIntentId: "seti_new" }),
+      ).resolves.toStrictEqual({ id: "pm_new", result: "SUCCESSFULLY_TOKENIZED" });
+      expect(stripe.paymentMethods.list).toHaveBeenCalledTimes(2);
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+
+      pages();
+      await expect(service.list(context)).rejects.toThrow("Stripe returned a malformed card page");
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+
+    it("list fails instead of answering part of the cards when a page has no has_more", async () => {
+      vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
+      stripe.paymentMethods.list
+        .mockReset()
+        .mockResolvedValueOnce(pageOne)
+        .mockResolvedValueOnce({ data: pageTwo.data });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.list(context)).rejects.toThrow("Stripe returned a malformed card page");
+    });
+
     it("skips an earlier copy something else already detached and keeps going", async () => {
       savedNewCard();
       stripe.paymentMethods.list.mockResolvedValueOnce({
@@ -540,7 +623,7 @@ describe("StoredPaymentMethodsService", () => {
       vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     });
 
-    it("answers SUCCESSFULLY_DELETED for a card that is already detached, without detaching", async () => {
+    it("answers SUCCESSFULLY_DELETED for a card that is already detached (customer: null), without detaching", async () => {
       stripe.paymentMethods.retrieve.mockResolvedValue({ id: "pm_gone", customer: null });
       const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
 
@@ -548,6 +631,36 @@ describe("StoredPaymentMethodsService", () => {
         service.remove({ ...context, paymentMethodId: "pm_gone" }),
       ).resolves.toStrictEqual({ result: "SUCCESSFULLY_DELETED" });
       expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["without a customer field", { id: "pm_123" }],
+      ["with an undefined customer", { id: "pm_123", customer: undefined }],
+      ["with an empty customer", { id: "pm_123", customer: "" }],
+      ["with a customer object without an id", { id: "pm_123", customer: {} }],
+      ["with a numeric customer", { id: "pm_123", customer: 7 }],
+    ])("refuses, without detaching, a card Stripe returns %s", async (_name, method) => {
+      stripe.paymentMethods.retrieve.mockReset().mockResolvedValue(method);
+      stripe.paymentMethods.detach.mockReset();
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+        "Stripe returned the payment method without a readable customer",
+      );
+      expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+
+    it("rethrows when the re-read after a refused detach has no readable customer", async () => {
+      stripe.paymentMethods.retrieve
+        .mockReset()
+        .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
+        .mockResolvedValueOnce({ id: "pm_123" });
+      stripe.paymentMethods.detach.mockReset().mockRejectedValueOnce(notAttached());
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+        "Stripe returned the payment method without a readable customer",
+      );
     });
 
     it("answers SUCCESSFULLY_DELETED when Stripe has no such payment method", async () => {

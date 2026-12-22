@@ -34,7 +34,7 @@ describe("StripeRefundHandler", () => {
     });
 
     describe("refund.updated", () => {
-      it.each(["succeeded", "failed", "pending"] as const)(
+      it.each(["succeeded", "failed", "pending", "canceled", "requires_action"] as const)(
         "reports a %s refund exactly as charge.refund.updated does",
         async (status) => {
           const transactionRecorder = new MockedTransactionRecorder();
@@ -60,6 +60,37 @@ describe("StripeRefundHandler", () => {
 
           expect(updated).toStrictEqual(chargeUpdated);
           expect(updated.pspReference).toBe(mockedStripeRefundId);
+        },
+      );
+    });
+
+    describe("a refund without a status the app can report", () => {
+      it.each(
+        [null, "unknown_state"].flatMap((status) => [
+          { status, name: "refund.updated", mock: getMockedRefundUpdatedEvent },
+          { status, name: "charge.refund.updated", mock: getMockedChargeRefundUpdatedEvent },
+        ]),
+      )(
+        "returns MalformedEventError for status $status as $name, without throwing",
+        async ({ status, mock }) => {
+          const transactionRecorder = new MockedTransactionRecorder();
+
+          transactionRecorder.transactions = {
+            [mockedStripePaymentIntentId]: getMockedRecordedTransaction(),
+          };
+          const event = mock();
+
+          event.data.object.status = status;
+
+          const result = await new StripeRefundHandler().processRefundEvent({
+            event,
+            transactionRecorder,
+            appId: "appId",
+            saleorApiUrl: mockedSaleorApiUrl,
+            stripeEnv: "LIVE",
+          });
+
+          expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeRefundHandler.MalformedEventError);
         },
       );
     });
