@@ -107,6 +107,14 @@ describe("StripePaymentIntentHandler", () => {
       });
 
       expect(result.isOk()).toBe(true);
+      // A stale status is only logged: the event is still reported to Saleor.
+      const reports = result._unsafeUnwrap();
+
+      expect(reports).toHaveLength(1);
+      expect(reports[0].resolveEventReportVariables()).toMatchObject({
+        type: "CHARGE_SUCCESS",
+        pspReference: getMockedPaymentIntentSucceededEvent().data.object.id,
+      });
     });
 
     describe("type: payment_intent.succeeded", () => {

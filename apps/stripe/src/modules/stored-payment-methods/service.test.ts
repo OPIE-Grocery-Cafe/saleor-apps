@@ -10,6 +10,20 @@ import { StripeClient } from "@/modules/stripe/stripe-client";
 import { StoredPaymentCustomerRepo } from "./customer-repo";
 import { StoredPaymentMethodsService, StoredPaymentMethodUnavailableError } from "./service";
 
+/** A card as Stripe lists it on cus_123; `card` fields may be overridden. */
+const listed = (
+  id: string,
+  created: number,
+  card: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  object: "payment_method",
+  type: "card",
+  customer: "cus_123",
+  created,
+  card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2030, ...card },
+});
+
 describe("StoredPaymentMethodsService", () => {
   const customerRepo = new StoredPaymentCustomerRepo({} as Pool);
   const stripe = {
@@ -152,9 +166,7 @@ describe("StoredPaymentMethodsService", () => {
   it("returns only display-safe card fields", async () => {
     vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     stripe.paymentMethods.list.mockResolvedValue({
-      data: [
-        { id: "pm_123", card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2030 } },
-      ],
+      data: [listed("pm_123", 100, { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2030 })],
       has_more: false,
     });
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
@@ -280,7 +292,7 @@ describe("StoredPaymentMethodsService", () => {
       card: { fingerprint: "fp_visa" },
     });
     stripe.paymentMethods.list.mockResolvedValue({
-      data: [{ id: "pm_123", created: 100, card: { fingerprint: "fp_visa" } }],
+      data: [listed("pm_123", 100, { fingerprint: "fp_visa" })],
       has_more: false,
     });
     const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
@@ -309,9 +321,9 @@ describe("StoredPaymentMethodsService", () => {
     });
     stripe.paymentMethods.list.mockResolvedValue({
       data: [
-        { id: "pm_new", created: 300, card: { fingerprint: "fp_visa", last4: "4242" } },
-        { id: "pm_other", created: 200, card: { fingerprint: "fp_mastercard", last4: "4444" } },
-        { id: "pm_old", created: 100, card: { fingerprint: "fp_visa", last4: "4242" } },
+        listed("pm_new", 300, { fingerprint: "fp_visa", last4: "4242" }),
+        listed("pm_other", 200, { fingerprint: "fp_mastercard", last4: "4444" }),
+        listed("pm_old", 100, { fingerprint: "fp_visa", last4: "4242" }),
       ],
       has_more: false,
     });
@@ -347,8 +359,8 @@ describe("StoredPaymentMethodsService", () => {
     // Another save of the same card finished in between: its copy is newer.
     stripe.paymentMethods.list.mockResolvedValue({
       data: [
-        { id: "pm_second", created: 200, card: { fingerprint: "fp_visa" } },
-        { id: "pm_first", created: 100, card: { fingerprint: "fp_visa" } },
+        listed("pm_second", 200, { fingerprint: "fp_visa" }),
+        listed("pm_first", 100, { fingerprint: "fp_visa" }),
       ],
       has_more: false,
     });
@@ -426,11 +438,8 @@ describe("StoredPaymentMethodsService", () => {
   });
 
   describe("reading every page of saved cards", () => {
-    const card = (index: number, fingerprint = `fp_${index}`) => ({
-      id: `pm_${String(index).padStart(3, "0")}`,
-      created: index,
-      card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2030, fingerprint },
-    });
+    const card = (index: number, fingerprint = `fp_${index}`) =>
+      listed(`pm_${String(index).padStart(3, "0")}`, index, { fingerprint });
     const cards = Array.from({ length: 150 }, (_, index) => card(index + 1));
     const pageOne = { data: cards.slice(0, 100), has_more: true };
     const pageTwo = { data: cards.slice(100), has_more: false };
@@ -564,6 +573,73 @@ describe("StoredPaymentMethodsService", () => {
       pages();
       await expect(service.list(context)).rejects.toThrow("Stripe returned a malformed card page");
       expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+    });
+
+    const withoutKey = (entry: Record<string, unknown>, key: string) =>
+      Object.fromEntries(Object.entries(entry).filter(([name]) => name !== key));
+    const unreadable: Array<[string, unknown]> = [
+      ["null", null],
+      ["an entry without card", withoutKey(card(151, "fp_dup"), "card")],
+      ["an entry without id", withoutKey(card(151, "fp_dup"), "id")],
+      ["a created that is not a number", { ...card(151, "fp_dup"), created: "151" }],
+      [
+        "a card without last4",
+        { ...card(151, "fp_dup"), card: withoutKey(card(151, "fp_dup").card as never, "last4") },
+      ],
+      ["a numeric fingerprint", listed("pm_151", 151, { fingerprint: 42 })],
+      ["another customer's card", { ...card(151, "fp_dup"), customer: "cus_other" }],
+      ["a detached card (customer null)", { ...card(151, "fp_dup"), customer: null }],
+    ];
+
+    it.each(unreadable)(
+      "detaches nothing and lists nothing when the final page holds %s",
+      async (_, entry) => {
+        savedNewCard();
+        stripe.paymentMethods.detach.mockReset();
+        const pages = () =>
+          stripe.paymentMethods.list
+            .mockReset()
+            .mockResolvedValueOnce({
+              data: [card(1, "fp_dup"), ...pageOne.data.slice(1)],
+              has_more: true,
+            })
+            .mockResolvedValueOnce({ data: [...pageTwo.data, entry], has_more: false });
+        const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+        pages();
+        await expect(service.list(context)).rejects.toThrow(/^Stripe returned a (malformed )?card/);
+
+        pages();
+        await expect(
+          service.processMethod({ ...context, setupIntentId: "seti_new" }),
+        ).resolves.toStrictEqual({ id: "pm_new", result: "SUCCESSFULLY_TOKENIZED" });
+        expect(stripe.paymentMethods.list).toHaveBeenCalledTimes(2);
+        expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      [
+        "an expanded customer",
+        { ...card(151, "fp_dup"), customer: { id: "cus_123", object: "customer" } },
+      ],
+      ["a null fingerprint", listed("pm_151", 151, { fingerprint: null })],
+      [
+        "no fingerprint",
+        { ...card(151), card: withoutKey(card(151).card as never, "fingerprint") },
+      ],
+    ])("accepts a card of this customer with %s", async (_, entry) => {
+      vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
+      stripe.paymentMethods.list
+        .mockReset()
+        .mockResolvedValueOnce(pageOne)
+        .mockResolvedValueOnce({ data: [...pageTwo.data, entry], has_more: false });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      const { paymentMethods } = await service.list(context);
+
+      expect(paymentMethods).toHaveLength(151);
+      expect(paymentMethods.at(-1)).toMatchObject({ id: "pm_151", name: "visa •••• 4242" });
     });
 
     it("list fails instead of answering part of the cards when a page has no has_more", async () => {

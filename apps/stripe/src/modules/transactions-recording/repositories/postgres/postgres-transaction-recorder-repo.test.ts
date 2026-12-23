@@ -92,6 +92,34 @@ describe("PostgresTransactionRecorderRepo", () => {
     expect(result._unsafeUnwrap()).toBe("updated");
   });
 
+  it("keeps a recorded terminal status from going backwards in the same UPDATE", async () => {
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ id: "installation-id" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] });
+    const repo = new PostgresTransactionRecorderRepo({ query } as unknown as Pool);
+    const eventAt = new Date("2026-08-13T00:00:00Z");
+
+    await repo.recordStatus(access, {
+      id: transaction.stripePaymentIntentId,
+      status: "succeeded",
+      eventAt,
+    });
+
+    const [sql, params] = query.mock.calls[1];
+
+    expect(sql).toContain("NOT (stripe_status = ANY($6::text[])) OR stripe_status = $3");
+    expect(sql).toContain("last_event_at <= $4");
+    expect(params).toStrictEqual([
+      "installation-id",
+      transaction.stripePaymentIntentId,
+      "succeeded",
+      eventAt,
+      true,
+      ["succeeded", "canceled"],
+    ]);
+  });
+
   it("returns stale when a newer status already exists", async () => {
     const query = vi
       .fn()

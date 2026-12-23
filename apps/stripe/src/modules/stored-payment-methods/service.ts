@@ -48,6 +48,34 @@ function ownership(method: Stripe.PaymentMethod): Ownership {
 
 const UNREADABLE_CUSTOMER = "Stripe returned the payment method without a readable customer";
 
+/**
+ * Whether a card list entry is a card the list and the duplicate check can read: an ID, a numeric
+ * `created`, type `card`, and the card's brand, last four digits and expiry. The fingerprint may be
+ * missing or null (no duplicate check), never another type.
+ */
+function isReadableCard(entry: unknown): entry is Stripe.PaymentMethod {
+  if (typeof entry !== "object" || entry === null) return false;
+  const method = entry as Record<string, unknown>;
+  const card = method.card as Record<string, unknown> | null | undefined;
+
+  return (
+    typeof method.id === "string" &&
+    method.id !== "" &&
+    typeof method.created === "number" &&
+    Number.isFinite(method.created) &&
+    method.type === "card" &&
+    typeof card === "object" &&
+    card !== null &&
+    typeof card.brand === "string" &&
+    typeof card.last4 === "string" &&
+    typeof card.exp_month === "number" &&
+    typeof card.exp_year === "number" &&
+    (card.fingerprint === undefined ||
+      card.fingerprint === null ||
+      typeof card.fingerprint === "string")
+  );
+}
+
 function isMissing(error: unknown): boolean {
   return Boolean(
     error && typeof error === "object" && "code" in error && error.code === "resource_missing",
@@ -164,7 +192,8 @@ export class StoredPaymentMethodsService {
    * just verified. Copies of the same card number (Stripe's `card.fingerprint`) created before it are
    * detached, so the customer's list never shows the same card twice; only earlier copies, so two
    * saves of one card at once keep the later one instead of detaching each other. Every page of the
-   * customer's cards is read before the first detach, so a failed read detaches nothing. A copy
+   * customer's cards is read and checked before the first detach, so a failed read, an unreadable
+   * card or another customer's card on any page detaches nothing. A copy
    * something else detached in the meantime is skipped. Answers `gone` when the card is no longer
    * attached to the customer (a newer copy replaced it, it was removed, or Stripe no longer has it),
    * and `unknown` when Stripe can't be read: best effort, the card is saved either way and the
@@ -343,7 +372,8 @@ export class StoredPaymentMethodsService {
 
   /**
    * Every card saved on the customer, read page by page. Throws if any page can't be read, or has no
-   * `data` list or boolean `has_more`, so a caller never acts on part of the list.
+   * `data` list or boolean `has_more`, or if any entry is not a readable card owned by this customer,
+   * so a caller never acts on part of the list or on a card that isn't the customer's.
    */
   private async listCards(stripe: Stripe, customerId: string): Promise<Stripe.PaymentMethod[]> {
     const cards: Stripe.PaymentMethod[] = [];
@@ -361,7 +391,15 @@ export class StoredPaymentMethodsService {
       if (!Array.isArray(page.data) || typeof page.has_more !== "boolean") {
         throw new Error("Stripe returned a malformed card page");
       }
-      cards.push(...page.data);
+      for (const entry of page.data as unknown[]) {
+        if (!isReadableCard(entry)) throw new Error("Stripe returned a malformed card");
+        const owner = ownership(entry);
+
+        if (owner.kind !== "owned" || owner.id !== customerId) {
+          throw new Error("Stripe returned a card of another customer");
+        }
+        cards.push(entry);
+      }
       const last = page.data.at(-1);
 
       if (!page.has_more) return cards;
