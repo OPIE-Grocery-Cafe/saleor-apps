@@ -49,7 +49,15 @@ function ownership(method: Stripe.PaymentMethod): Ownership {
 const UNREADABLE_CUSTOMER = "Stripe returned the payment method without a readable customer";
 
 /**
- * Both listing and duplicate cleanup need a usable ID and display fields on every page.
+ * Match the storefront's isCheckoutPaymentMethodId. A card checkout can't use
+ * must never authorize duplicate cleanup.
+ */
+export function isUsablePaymentMethodId(value: unknown): value is string {
+  return typeof value === "string" && /^pm_[A-Za-z0-9]{1,200}$/.test(value);
+}
+
+/**
+ * Both listing and duplicate cleanup need an ID checkout accepts and display fields on every page.
  * Stripe returns a month and a four-digit year. Expired cards are still readable.
  * A missing or null fingerprint just means there's no duplicate check for that card.
  */
@@ -59,8 +67,7 @@ function isReadableCard(entry: unknown): entry is Stripe.PaymentMethod {
   const card = method.card as Record<string, unknown> | null | undefined;
 
   return (
-    typeof method.id === "string" &&
-    /^\S+$/.test(method.id) &&
+    isUsablePaymentMethodId(method.id) &&
     typeof method.created === "number" &&
     Number.isFinite(method.created) &&
     method.type === "card" &&
@@ -201,7 +208,8 @@ export class StoredPaymentMethodsService {
    * detached, so the customer's list never shows the same card twice; only earlier copies, so two
    * saves of one card at once keep the later one instead of detaching each other. Every page of the
    * customer's cards is read and checked before the first detach, so a failed read, an unreadable
-   * card or another customer's card on any page detaches nothing. A copy
+   * card or another customer's card on any page detaches nothing. An unusable ID for the
+   * just-saved card also leaves every earlier copy in place. A copy
    * something else detached in the meantime is skipped. Answers `gone` when the card is no longer
    * attached to the customer (a newer copy replaced it, it was removed, or Stripe no longer has it),
    * and `unknown` when Stripe can't be read: best effort, the card is saved either way and the
@@ -212,6 +220,11 @@ export class StoredPaymentMethodsService {
     customerId: string,
     paymentMethodId: string,
   ): Promise<"kept" | "gone" | "unknown"> {
+    if (!isUsablePaymentMethodId(paymentMethodId)) {
+      this.logger.warn("Stripe returned an unusable ID for a just-saved card");
+
+      return "unknown";
+    }
     let saved: Stripe.PaymentMethod;
 
     try {
@@ -226,6 +239,11 @@ export class StoredPaymentMethodsService {
 
     try {
       if (ownerOf(saved) !== customerId) return "gone";
+      if (saved.id !== paymentMethodId) {
+        this.logger.warn("Stripe returned a different ID for a just-saved card");
+
+        return "unknown";
+      }
       const fingerprint = saved.card?.fingerprint;
 
       if (!fingerprint) return "kept";
