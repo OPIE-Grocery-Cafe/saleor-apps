@@ -5,6 +5,8 @@
 import { testApiHandler } from "next-test-api-route-handler";
 import { describe, expect, it, vi } from "vitest";
 
+import packageJson from "@/package.json";
+
 import * as manifestHandlers from "./route";
 
 vi.mock("@/lib/env", async () => {
@@ -21,6 +23,17 @@ vi.mock("@/lib/env", async () => {
 });
 
 describe("Manifest handler", async () => {
+  it("Reports the app's package version", async () => {
+    await testApiHandler({
+      appHandler: manifestHandlers,
+      async test({ fetch }) {
+        const body = await fetch({ method: "GET" }).then((r) => r.json());
+
+        expect(body.version).toBe(packageJson.version);
+      },
+    });
+  });
+
   /**
    * Verify snapshot - if your changes cause manifest to be different, ensure changes are expected
    */
