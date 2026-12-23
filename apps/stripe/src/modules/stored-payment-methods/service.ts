@@ -49,9 +49,9 @@ function ownership(method: Stripe.PaymentMethod): Ownership {
 const UNREADABLE_CUSTOMER = "Stripe returned the payment method without a readable customer";
 
 /**
- * Whether a card list entry is a card the list and the duplicate check can read: an ID, a numeric
- * `created`, type `card`, and the card's brand, last four digits and expiry. The fingerprint may be
- * missing or null (no duplicate check), never another type.
+ * Both listing and duplicate cleanup need a usable ID and display fields on every page.
+ * Stripe returns a month and a four-digit year. Expired cards are still readable.
+ * A missing or null fingerprint just means there's no duplicate check for that card.
  */
 function isReadableCard(entry: unknown): entry is Stripe.PaymentMethod {
   if (typeof entry !== "object" || entry === null) return false;
@@ -60,16 +60,24 @@ function isReadableCard(entry: unknown): entry is Stripe.PaymentMethod {
 
   return (
     typeof method.id === "string" &&
-    method.id !== "" &&
+    /^\S+$/.test(method.id) &&
     typeof method.created === "number" &&
     Number.isFinite(method.created) &&
     method.type === "card" &&
     typeof card === "object" &&
     card !== null &&
     typeof card.brand === "string" &&
+    card.brand.trim() !== "" &&
     typeof card.last4 === "string" &&
+    /^[0-9]{4}$/.test(card.last4) &&
     typeof card.exp_month === "number" &&
+    Number.isInteger(card.exp_month) &&
+    card.exp_month >= 1 &&
+    card.exp_month <= 12 &&
     typeof card.exp_year === "number" &&
+    Number.isInteger(card.exp_year) &&
+    card.exp_year >= 1000 &&
+    card.exp_year <= 9999 &&
     (card.fingerprint === undefined ||
       card.fingerprint === null ||
       typeof card.fingerprint === "string")
