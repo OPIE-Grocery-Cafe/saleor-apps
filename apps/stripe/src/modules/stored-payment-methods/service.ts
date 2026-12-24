@@ -209,7 +209,10 @@ export class StoredPaymentMethodsService {
    * saves of one card at once keep the later one instead of detaching each other. Every page of the
    * customer's cards is read and checked before the first detach, so a failed read, an unreadable
    * card or another customer's card on any page detaches nothing. An unusable ID for the
-   * just-saved card also leaves every earlier copy in place. A copy
+   * just-saved card also leaves every earlier copy in place, and so does a just-saved card that
+   * can't be read or that the list doesn't show exactly once with the same creation time and
+   * fingerprint: Stripe's answers then disagree about which card is the new one. The just-saved
+   * card itself is never detached. A copy
    * something else detached in the meantime is skipped. Answers `gone` when the card is no longer
    * attached to the customer (a newer copy replaced it, it was removed, or Stripe no longer has it),
    * and `unknown` when Stripe can't be read: best effort, the card is saved either way and the
@@ -244,16 +247,32 @@ export class StoredPaymentMethodsService {
 
         return "unknown";
       }
+      if (!isReadableCard(saved)) {
+        this.logger.warn("Stripe returned an unreadable just-saved card");
+
+        return "unknown";
+      }
       const fingerprint = saved.card?.fingerprint;
 
       if (!fingerprint) return "kept";
       const methods = await this.listCards(stripe, customerId);
+      const listed = methods.filter((method) => method.id === saved.id);
+
+      if (
+        listed.length !== 1 ||
+        listed[0].created !== saved.created ||
+        listed[0].card?.fingerprint !== fingerprint
+      ) {
+        this.logger.warn("Stripe's card list disagrees with the just-saved card");
+
+        return "unknown";
+      }
       const earlier = (method: Stripe.PaymentMethod) =>
         method.created < saved.created ||
         (method.created === saved.created && method.id < saved.id);
 
       for (const method of methods) {
-        if (method.card?.fingerprint === fingerprint && earlier(method)) {
+        if (method.id !== saved.id && method.card?.fingerprint === fingerprint && earlier(method)) {
           try {
             await stripe.paymentMethods.detach(method.id);
           } catch (error) {
@@ -325,6 +344,9 @@ export class StoredPaymentMethodsService {
       }
       throw error;
     }
+    // An answer about another card never pays with it, whoever it belongs to.
+    if (method.id !== context.paymentMethodId)
+      throw new Error("Stripe returned a different payment method");
     const owner = typeof method.customer === "string" ? method.customer : method.customer?.id;
 
     if (owner !== customer)

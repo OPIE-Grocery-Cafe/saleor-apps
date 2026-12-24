@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockedSaleorTransactionId } from "@/__tests__/mocks/constants";
 import { mockedGraphqlClient } from "@/__tests__/mocks/graphql-client";
 import { mockedStripePaymentIntentId } from "@/__tests__/mocks/mocked-stripe-payment-intent-id";
+import { type TransactionEventReportErrorCode } from "@/generated/graphql";
 import { SaleorMoney } from "@/modules/saleor/saleor-money";
 import {
   TransactionEventReporter,
@@ -91,6 +92,45 @@ describe("TransactionEventReporter", () => {
 
   it("Returns UnhandledError when there are no errors and no transactionEvent", async () => {
     answer({ alreadyProcessed: false, transactionEvent: null, errors: [] });
+
+    expect((await report())._unsafeUnwrapErr()).toBeInstanceOf(
+      TransactionEventReporterErrors.UnhandledError,
+    );
+  });
+
+  const unconfirmedEvents = [{}, { id: "" }, { id: "   " }, { id: null }, { id: 5 }];
+
+  it.each(unconfirmedEvents)(
+    "Returns UnhandledError when Saleor answers without an event id (%o)",
+    async (transactionEvent) => {
+      answer({ alreadyProcessed: false, transactionEvent, errors: [] });
+
+      expect((await report())._unsafeUnwrapErr()).toBeInstanceOf(
+        TransactionEventReporterErrors.UnhandledError,
+      );
+    },
+  );
+
+  it.each(unconfirmedEvents)(
+    "Returns UnhandledError, not AlreadyReportedError, for alreadyProcessed without an event id (%o)",
+    async (transactionEvent) => {
+      answer({ alreadyProcessed: true, transactionEvent, errors: [] });
+
+      const error = (await report())._unsafeUnwrapErr();
+
+      expect(error).toBeInstanceOf(TransactionEventReporterErrors.UnhandledError);
+      expect(error).not.toBeInstanceOf(TransactionEventReporterErrors.AlreadyReportedError);
+    },
+  );
+
+  it("Returns UnhandledError for an error code it doesn't know, even with an event", async () => {
+    answer({
+      alreadyProcessed: false,
+      transactionEvent: { id: "ev_1" },
+      errors: [
+        { code: "SOMETHING_NEW" as TransactionEventReportErrorCode, field: null, message: "x" },
+      ],
+    });
 
     expect((await report())._unsafeUnwrapErr()).toBeInstanceOf(
       TransactionEventReporterErrors.UnhandledError,

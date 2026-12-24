@@ -166,23 +166,30 @@ export class TransactionEventReporter implements ITransactionEventReporter {
               }),
             );
           }
+          default: {
+            // A code this app doesn't know: the report did not count, even with an event in the answer.
+            return err(
+              new UnhandledError("Error reporting transaction event: unknown error code", {
+                cause: BaseError.normalize(mutationError),
+              }),
+            );
+          }
         }
       }
 
-      if (!data?.transactionEventReport?.transactionEvent) {
+      // A report counts only when Saleor names the event it recorded.
+      const eventId: unknown = data?.transactionEventReport?.transactionEvent?.id;
+
+      if (typeof eventId !== "string" || eventId.trim() === "") {
         return err(new UnhandledError("Error reporting transaction event: missing resolved data"));
       }
 
-      if (data.transactionEventReport.alreadyProcessed) {
-        return err(
-          new AlreadyReportedError(
-            `Event already reported: ${data.transactionEventReport.transactionEvent.id}`,
-          ),
-        );
+      if (data?.transactionEventReport?.alreadyProcessed) {
+        return err(new AlreadyReportedError(`Event already reported: ${eventId}`));
       }
 
       return ok({
-        createdEventId: data.transactionEventReport.transactionEvent.id,
+        createdEventId: eventId,
       });
     } catch (e) {
       return err(
