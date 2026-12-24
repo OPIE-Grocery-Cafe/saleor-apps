@@ -21,6 +21,7 @@ import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-fl
 import { createSaleorTransactionFlow } from "@/modules/saleor/saleor-transaction-flow";
 import {
   type ITransactionEventReporter,
+  TransactionEventReporter,
   TransactionEventReporterErrors,
   type TransactionEventReportResultResult,
 } from "@/modules/saleor/transaction-event-reporter";
@@ -554,6 +555,41 @@ describe("StripeWebhookUseCase - Error cases", () => {
         webhookParams: webhookParams,
       });
 
+      expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
+      expect(result._unsafeUnwrapErr().getResponse().status).toBe(500);
+    });
+
+    it("answers 500 when Saleor takes the report without naming the event it recorded, so Stripe retries", async () => {
+      const event = getMockedPaymentIntentSucceededEvent();
+      const graphqlClient = {
+        mutation: vi.fn(async () => ({
+          data: {
+            transactionEventReport: { alreadyProcessed: false, errors: [], transactionEvent: {} },
+          },
+        })),
+      };
+      const reporting = new StripeWebhookUseCase({
+        apl: mockApl,
+        appConfigRepo: mockedAppConfigRepo,
+        webhookEventVerifyFactory: () => eventVerify,
+        transactionEventReporterFactory: () =>
+          new TransactionEventReporter({ graphqlClient: graphqlClient as never }),
+        problemReporterFactory: () => new StripeProblemReporter({} as never),
+        transactionRecorder: mockTransactionRecorder,
+        webhookManager: new StripeWebhookManager(),
+        stripePaymentIntentsApiFactory,
+      });
+
+      recordChargeTransaction(createStripePaymentIntentId(event.data.object.id));
+      eventVerify.verifyEvent.mockImplementationOnce(() => ok(event));
+
+      const result = await reporting.execute({
+        rawBody: rawEventBody,
+        signatureHeader: "test-signature",
+        webhookParams: webhookParams,
+      });
+
+      expect(graphqlClient.mutation).toHaveBeenCalledOnce();
       expect(result._unsafeUnwrapErr()).toBeInstanceOf(StripeWebhookSeverErrorResponse);
       expect(result._unsafeUnwrapErr().getResponse().status).toBe(500);
     });
