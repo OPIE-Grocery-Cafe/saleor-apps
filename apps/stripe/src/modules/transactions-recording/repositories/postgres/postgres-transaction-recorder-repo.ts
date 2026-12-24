@@ -135,14 +135,27 @@ export class PostgresTransactionRecorderRepo implements TransactionRecorderRepo 
     try {
       const installationId = await this.requireInstallation(access);
       const terminal = new Set(["succeeded", "canceled"]);
+      /*
+       * Succeeded and canceled are final in Stripe: once recorded, only a replay of the same
+       * status is written, so a non-terminal event never moves the row backwards, whatever its
+       * second.
+       */
       const update = await this.pool.query(
         `UPDATE stripe.recorded_transactions
             SET stripe_status = $3, last_event_at = $4,
                 terminal_at = CASE WHEN $5 THEN COALESCE(terminal_at, $4) ELSE terminal_at END,
                 updated_at = now()
           WHERE installation_id = $1 AND payment_intent_id = $2
-            AND (last_event_at IS NULL OR last_event_at <= $4)`,
-        [installationId, event.id, event.status, event.eventAt, terminal.has(event.status)],
+            AND (last_event_at IS NULL OR last_event_at <= $4)
+            AND (stripe_status IS NULL OR NOT (stripe_status = ANY($6::text[])) OR stripe_status = $3)`,
+        [
+          installationId,
+          event.id,
+          event.status,
+          event.eventAt,
+          terminal.has(event.status),
+          [...terminal],
+        ],
       );
 
       if (update.rowCount === 1) return ok("updated" as const);

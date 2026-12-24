@@ -12,6 +12,7 @@ import { PostgresAppConfigRepo } from "@/modules/app-config/repositories/postgre
 import { getStripePostgresEncryptor, getStripePostgresPool } from "@/modules/postgres/postgres";
 import { createResolvedTransactionFlow } from "@/modules/resolved-transaction-flow";
 import { createSaleorTransactionFlow } from "@/modules/saleor/saleor-transaction-flow";
+import { createSaleorTransactionId } from "@/modules/saleor/saleor-transaction-id";
 import { createStripePaymentIntentId } from "@/modules/stripe/stripe-payment-intent-id";
 import { RecordedTransaction } from "@/modules/transactions-recording/domain/recorded-transaction";
 import { PostgresTransactionRecorderRepo } from "@/modules/transactions-recording/repositories/postgres/postgres-transaction-recorder-repo";
@@ -32,9 +33,12 @@ async function install() {
   return apl;
 }
 
-function transaction(paymentIntentId = "pi_postgres_integration") {
+function transaction(
+  paymentIntentId = "pi_postgres_integration",
+  saleorTransactionId = mockedSaleorTransactionId,
+) {
   return new RecordedTransaction({
-    saleorTransactionId: mockedSaleorTransactionId,
+    saleorTransactionId,
     stripePaymentIntentId: createStripePaymentIntentId(paymentIntentId),
     saleorTransactionFlow: createSaleorTransactionFlow("AUTHORIZATION"),
     resolvedTransactionFlow: createResolvedTransactionFlow("AUTHORIZATION"),
@@ -132,6 +136,131 @@ describe("Stripe PostgreSQL persistence", () => {
     expect(missing._unsafeUnwrapErr()).toBeInstanceOf(
       TransactionRecorderError.TransactionMissingError,
     );
+  });
+
+  describe("a recorded terminal PaymentIntent status", () => {
+    const T = new Date("2026-08-13T12:00:00Z");
+    const later = new Date("2026-08-13T12:00:01Z");
+
+    async function recordedRow(paymentIntentId: string) {
+      const { rows } = await getStripePostgresPool().query<{
+        stripe_status: string | null;
+        last_event_at: Date | null;
+        terminal_at: Date | null;
+      }>(
+        `SELECT stripe_status, last_event_at, terminal_at
+           FROM stripe.recorded_transactions
+          WHERE payment_intent_id = $1`,
+        [paymentIntentId],
+      );
+
+      return rows[0];
+    }
+
+    async function statusesInOrder(
+      paymentIntentId: string,
+      events: Array<{ status: string; eventAt: Date }>,
+    ) {
+      await install();
+      const repo = new PostgresTransactionRecorderRepo(getStripePostgresPool());
+      // Each PaymentIntent is its own Saleor transaction.
+      const recorded = transaction(
+        paymentIntentId,
+        createSaleorTransactionId(`saleor-${paymentIntentId}`),
+      );
+
+      expect((await repo.recordTransaction(access, recorded)).isOk()).toBe(true);
+      const results: string[] = [];
+
+      for (const event of events) {
+        results.push(
+          (
+            await repo.recordStatus(access, { id: recorded.stripePaymentIntentId, ...event })
+          )._unsafeUnwrap(),
+        );
+      }
+
+      return results;
+    }
+
+    it("is not replaced by a non-terminal status in the same second", async () => {
+      await expect(
+        statusesInOrder("pi_terminal_succeeded_then_processing", [
+          { status: "succeeded", eventAt: T },
+          { status: "processing", eventAt: T },
+        ]),
+      ).resolves.toStrictEqual(["updated", "stale"]);
+      await expect(recordedRow("pi_terminal_succeeded_then_processing")).resolves.toStrictEqual({
+        stripe_status: "succeeded",
+        last_event_at: T,
+        terminal_at: T,
+      });
+
+      await expect(
+        statusesInOrder("pi_terminal_canceled_then_requires_capture", [
+          { status: "canceled", eventAt: T },
+          { status: "requires_capture", eventAt: T },
+        ]),
+      ).resolves.toStrictEqual(["updated", "stale"]);
+      await expect(
+        recordedRow("pi_terminal_canceled_then_requires_capture"),
+      ).resolves.toMatchObject({ stripe_status: "canceled", terminal_at: T });
+    });
+
+    it("is not replaced by a non-terminal status in a later second", async () => {
+      await expect(
+        statusesInOrder("pi_terminal_succeeded_then_later_processing", [
+          { status: "succeeded", eventAt: T },
+          { status: "processing", eventAt: later },
+        ]),
+      ).resolves.toStrictEqual(["updated", "stale"]);
+      await expect(
+        recordedRow("pi_terminal_succeeded_then_later_processing"),
+      ).resolves.toStrictEqual({ stripe_status: "succeeded", last_event_at: T, terminal_at: T });
+    });
+
+    it("is reached from a non-terminal status in the same second", async () => {
+      await expect(
+        statusesInOrder("pi_processing_then_succeeded", [
+          { status: "processing", eventAt: T },
+          { status: "succeeded", eventAt: T },
+        ]),
+      ).resolves.toStrictEqual(["updated", "updated"]);
+      await expect(recordedRow("pi_processing_then_succeeded")).resolves.toStrictEqual({
+        stripe_status: "succeeded",
+        last_event_at: T,
+        terminal_at: T,
+      });
+    });
+
+    it("accepts a replay of itself and keeps its terminal_at", async () => {
+      await expect(
+        statusesInOrder("pi_succeeded_replayed", [
+          { status: "succeeded", eventAt: T },
+          { status: "succeeded", eventAt: T },
+          { status: "succeeded", eventAt: later },
+        ]),
+      ).resolves.toStrictEqual(["updated", "updated", "updated"]);
+      await expect(recordedRow("pi_succeeded_replayed")).resolves.toStrictEqual({
+        stripe_status: "succeeded",
+        last_event_at: later,
+        terminal_at: T,
+      });
+    });
+
+    it("leaves non-terminal statuses in the same second ordered by arrival", async () => {
+      await expect(
+        statusesInOrder("pi_requires_capture_then_processing", [
+          { status: "requires_capture", eventAt: T },
+          { status: "processing", eventAt: T },
+        ]),
+      ).resolves.toStrictEqual(["updated", "updated"]);
+      await expect(recordedRow("pi_requires_capture_then_processing")).resolves.toStrictEqual({
+        stripe_status: "processing",
+        last_event_at: T,
+        terminal_at: null,
+      });
+    });
   });
 
   it("proves stripe_runtime cannot use DDL, manage roles, or read smtp", async () => {
