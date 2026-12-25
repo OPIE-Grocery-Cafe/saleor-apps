@@ -115,6 +115,7 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
 
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: mockedStripeCardPaymentMethod,
       }),
     );
@@ -416,7 +417,7 @@ describe("StripeWebhookUseCase - handling payment_intent.success event", () => {
       saleorDown = false;
       capturedBelowAuthorization();
       vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
-        ok({ payment_method: mockedStripeCardPaymentMethod }),
+        ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
       );
 
       const redelivery = await instance.execute({
@@ -488,6 +489,7 @@ describe("StripeWebhookUseCase - handling payment_intent.amount_capturable_updat
     mockTransactionRecorder.reset();
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: mockedStripeOtherPaymentMethod,
       }),
     );
@@ -589,6 +591,7 @@ describe("StripeWebhookUseCase - handling payment_intent.payment_failed event", 
 
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: null,
       }),
     );
@@ -752,6 +755,7 @@ describe("StripeWebhookUseCase - handling payment_intent.processing event", () =
     mockTransactionRecorder.reset();
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: mockedStripeCardPaymentMethod,
       }),
     );
@@ -919,6 +923,7 @@ describe("StripeWebhookUseCase - handling payment_intent.requires_action event",
     mockTransactionRecorder.reset();
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: mockedStripeCardPaymentMethod,
       }),
     );
@@ -1098,6 +1103,7 @@ describe("StripeWebhookUseCase - handling payment_intent.canceled event", () => 
     mockTransactionRecorder.reset();
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
       ok({
+        id: mockedStripePaymentIntentId,
         payment_method: mockedStripeCardPaymentMethod,
       }),
     );
@@ -1568,7 +1574,7 @@ describe("StripeWebhookUseCase - Saleor's answer to a report that conflicts or r
     loggerMock.error.mockClear();
     loggerMock.info.mockClear();
     vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementation(async () =>
-      ok({ payment_method: mockedStripeCardPaymentMethod }),
+      ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
     );
 
     instance = new StripeWebhookUseCase({

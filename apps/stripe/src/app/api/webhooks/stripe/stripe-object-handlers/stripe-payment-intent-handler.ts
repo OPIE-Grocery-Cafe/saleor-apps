@@ -163,6 +163,15 @@ export class StripePaymentIntentHandler {
       return null;
     }
 
+    // Another PaymentIntent's card never describes this payment.
+    if (getPaymentIntentResult.value.id !== paymentIntentId) {
+      this.logger.warn(
+        "Stripe returned a different PaymentIntent - falling back to null as payment method details",
+      );
+
+      return null;
+    }
+
     const paymentMethodDetailsResult = SaleorPaymentMethodDetails.createFromStripe(
       getPaymentIntentResult.value.payment_method,
     );

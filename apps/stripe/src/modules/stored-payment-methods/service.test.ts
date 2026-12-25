@@ -306,6 +306,24 @@ describe("StoredPaymentMethodsService", () => {
     });
   });
 
+  it("throws and detaches nothing when Stripe answers another SetupIntent", async () => {
+    vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
+    stripe.setupIntents.retrieve.mockResolvedValue({
+      id: "seti_B",
+      customer: "cus_123",
+      status: "succeeded",
+      payment_method: "pm_123",
+    });
+    const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+    await expect(service.processMethod({ ...context, setupIntentId: "seti_123" })).rejects.toThrow(
+      "Stripe returned a different SetupIntent",
+    );
+    expect(stripe.paymentMethods.list).not.toHaveBeenCalled();
+    expect(stripe.paymentMethods.retrieve).not.toHaveBeenCalled();
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+  });
+
   it("keeps the newly saved card and detaches earlier copies of the same card", async () => {
     vi.spyOn(customerRepo, "get").mockResolvedValue("cus_123");
     stripe.setupIntents.retrieve.mockResolvedValue({
@@ -1008,6 +1026,82 @@ describe("StoredPaymentMethodsService", () => {
       ]);
       // Both read the card while it was attached, so both tried to detach it.
       expect(stripe.paymentMethods.detach).toHaveBeenCalledTimes(2);
+    });
+
+    it("answers SUCCESSFULLY_DELETED when the detach answers the card detached", async () => {
+      stripe.paymentMethods.retrieve.mockResolvedValue({ id: "pm_123", customer: "cus_123" });
+      stripe.paymentMethods.detach.mockResolvedValue({ id: "pm_123", customer: null });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(
+        service.remove({ ...context, paymentMethodId: "pm_123" }),
+      ).resolves.toStrictEqual({ result: "SUCCESSFULLY_DELETED" });
+      expect(stripe.paymentMethods.detach).toHaveBeenCalledWith("pm_123");
+      expect(stripe.paymentMethods.retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["detached", { id: "pm_B", customer: null }],
+      ["owned by the customer", { id: "pm_B", customer: "cus_123" }],
+    ])(
+      "throws and never detaches when Stripe's read answers another payment method, %s",
+      async (_name, method) => {
+        stripe.paymentMethods.retrieve.mockResolvedValue(method);
+        const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+        await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+          "Stripe returned a different payment method",
+        );
+        expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+      },
+    );
+
+    it("throws when detach answers the card still attached and the reread agrees", async () => {
+      stripe.paymentMethods.retrieve.mockResolvedValue({ id: "pm_123", customer: "cus_123" });
+      stripe.paymentMethods.detach.mockResolvedValue({ id: "pm_123", customer: "cus_123" });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+        "Stripe did not detach the payment method",
+      );
+      expect(stripe.paymentMethods.retrieve).toHaveBeenCalledTimes(2);
+    });
+
+    it("answers SUCCESSFULLY_DELETED when detach's answer names another card but the reread shows it detached", async () => {
+      stripe.paymentMethods.retrieve
+        .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
+        .mockResolvedValueOnce({ id: "pm_123", customer: null });
+      stripe.paymentMethods.detach.mockResolvedValue({ id: "pm_B", customer: null });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(
+        service.remove({ ...context, paymentMethodId: "pm_123" }),
+      ).resolves.toStrictEqual({ result: "SUCCESSFULLY_DELETED" });
+      expect(stripe.paymentMethods.retrieve).toHaveBeenCalledTimes(2);
+    });
+
+    it("throws when the reread after detach answers another payment method", async () => {
+      stripe.paymentMethods.retrieve
+        .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
+        .mockResolvedValueOnce({ id: "pm_B", customer: null });
+      stripe.paymentMethods.detach.mockResolvedValue({ id: "pm_B", customer: null });
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+        "Stripe returned a different payment method",
+      );
+    });
+
+    it("throws when the reread after a refused detach answers another payment method", async () => {
+      stripe.paymentMethods.retrieve
+        .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
+        .mockResolvedValueOnce({ id: "pm_B", customer: null });
+      stripe.paymentMethods.detach.mockRejectedValueOnce(notAttached());
+      const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+      await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+        "Stripe returned a different payment method",
+      );
     });
   });
 });
