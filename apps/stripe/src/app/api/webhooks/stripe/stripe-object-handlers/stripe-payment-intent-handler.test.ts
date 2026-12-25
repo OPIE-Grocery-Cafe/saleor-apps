@@ -94,7 +94,7 @@ describe("StripePaymentIntentHandler", () => {
       };
       vi.spyOn(recorder, "recordStatus").mockResolvedValue(ok("stale" as const));
       vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockResolvedValue(
-        ok({ payment_method: mockedStripeCardPaymentMethod }),
+        ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
       );
 
       const result = await new StripePaymentIntentHandler().processPaymentIntentEvent({
@@ -117,6 +117,43 @@ describe("StripePaymentIntentHandler", () => {
       });
     });
 
+    it("reports the event without card details when Stripe's PaymentIntent read names another PaymentIntent", async () => {
+      const recorder = new MockedTransactionRecorder();
+
+      recorder.transactions = {
+        [mockedStripePaymentIntentId]: getMockedRecordedTransaction({
+          resolvedTransactionFlow: createResolvedTransactionFlow("CHARGE"),
+        }),
+      };
+      vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(async () =>
+        ok({ id: "pi_ANOTHER", payment_method: mockedStripeCardPaymentMethod }),
+      );
+      const event = getMockedPaymentIntentSucceededEvent();
+      const handler = new StripePaymentIntentHandler();
+      const warnSpy = vi.spyOn(handler.logger, "warn");
+
+      const result = await handler.processPaymentIntentEvent({
+        event,
+        transactionRecorder: recorder,
+        appId: "appId",
+        saleorApiUrl: mockedSaleorApiUrl,
+        stripeEnv: "LIVE",
+        stripePaymentIntentsApi: mockedStripePaymentIntentsApi,
+      });
+
+      expect(result.isOk()).toBe(true);
+      const variables = result._unsafeUnwrap()[0].resolveEventReportVariables();
+
+      expect(variables).toMatchObject({
+        type: "CHARGE_SUCCESS",
+        pspReference: event.data.object.id,
+      });
+      expect(variables.saleorPaymentMethodDetailsInput).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(
+        "Stripe returned a different PaymentIntent - falling back to null as payment method details",
+      );
+    });
+
     describe("type: payment_intent.succeeded", () => {
       it.each([
         createResolvedTransactionFlow("AUTHORIZATION"),
@@ -135,6 +172,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: mockedStripeCardPaymentMethod,
               }),
           );
@@ -186,7 +224,8 @@ describe("StripePaymentIntentHandler", () => {
           }),
         };
         vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
-          async () => ok({ payment_method: mockedStripeCardPaymentMethod }),
+          async () =>
+            ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
         );
 
         // OPI-415: authorized 17.78 at checkout, captured 17.03 after picking.
@@ -241,7 +280,8 @@ describe("StripePaymentIntentHandler", () => {
           }),
         };
         vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
-          async () => ok({ payment_method: mockedStripeCardPaymentMethod }),
+          async () =>
+            ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
         );
 
         const event = getMockedPaymentIntentSucceededEvent();
@@ -291,6 +331,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: mockedStripeOtherPaymentMethod,
               }),
           );
@@ -354,6 +395,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: null,
               }),
           );
@@ -414,6 +456,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: "pm_1MockedOtherPaymentMethod",
               }),
           );
@@ -474,6 +517,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: mockedStripeOtherPaymentMethod,
               }),
           );
@@ -675,7 +719,7 @@ describe("StripePaymentIntentHandler", () => {
             }),
           };
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockResolvedValue(
-            ok({ payment_method: mockedStripeCardPaymentMethod } as Stripe.PaymentIntent),
+            ok({ id: mockedStripePaymentIntentId, payment_method: mockedStripeCardPaymentMethod }),
           );
 
           const handler = new StripePaymentIntentHandler();
@@ -729,6 +773,7 @@ describe("StripePaymentIntentHandler", () => {
           vi.spyOn(mockedStripePaymentIntentsApi, "getPaymentIntent").mockImplementationOnce(
             async () =>
               ok({
+                id: mockedStripePaymentIntentId,
                 payment_method: mockedStripeCardPaymentMethod,
               }),
           );

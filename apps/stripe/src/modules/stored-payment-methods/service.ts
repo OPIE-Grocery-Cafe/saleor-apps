@@ -181,6 +181,10 @@ export class StoredPaymentMethodsService {
 
     if (!customerId) return { result: "FAILED_TO_TOKENIZE", error: "Stripe customer not found" };
     const setupIntent = await stripe.setupIntents.retrieve(context.setupIntentId);
+
+    // An answer about another setup never finishes this one or removes an earlier copy.
+    if (setupIntent.id !== context.setupIntentId)
+      throw new Error("Stripe returned a different SetupIntent");
     const intentCustomer =
       typeof setupIntent.customer === "string" ? setupIntent.customer : setupIntent.customer?.id;
 
@@ -373,6 +377,9 @@ export class StoredPaymentMethodsService {
       if (isMissing(error)) return { result: "SUCCESSFULLY_DELETED" };
       throw error;
     }
+    // An answer about another card never removes this one, nor counts as its removal.
+    if (paymentMethod.id !== context.paymentMethodId)
+      throw new Error("Stripe returned a different payment method");
     const owner = ownership(paymentMethod);
 
     // Already detached (an earlier or concurrent removal): the removal's outcome already holds.
@@ -382,40 +389,59 @@ export class StoredPaymentMethodsService {
     if (owner.id !== customerId)
       return { result: "FAILED_TO_DELETE", error: "Payment method customer mismatch" };
 
+    let detached: Stripe.PaymentMethod;
+
     try {
-      await stripe.paymentMethods.detach(context.paymentMethodId);
+      detached = await stripe.paymentMethods.detach(context.paymentMethodId);
     } catch (error) {
       /*
        * A concurrent removal may have detached it between the retrieve and this detach; Stripe then
        * refuses the detach. Its message isn't a contract, so the card is read again instead.
        */
       if (await this.isAttachedTo(stripe, context.paymentMethodId, customerId)) throw error;
+
+      return { result: "SUCCESSFULLY_DELETED" };
     }
+    /*
+     * Stripe answers the detached card with `customer: null`. Any other answer (another card, still
+     * owned, unreadable) proves nothing, so the card is read again.
+     */
+    if (detached?.id === context.paymentMethodId && ownership(detached).kind === "detached")
+      return { result: "SUCCESSFULLY_DELETED" };
+    if (await this.isAttachedTo(stripe, context.paymentMethodId, customerId))
+      throw new Error("Stripe did not detach the payment method");
 
     return { result: "SUCCESSFULLY_DELETED" };
   }
 
   /**
    * Answers whether the payment method is still attached to the customer, reading it from Stripe.
-   * A payment method Stripe no longer has is not attached; one returned without a readable
-   * customer throws.
+   * Only a detached payment method, or one Stripe no longer has, is not attached. One returned
+   * without a readable customer, owned by another customer (Stripe never attaches a detached
+   * card again), or an answer naming another payment method, throws.
    */
   private async isAttachedTo(
     stripe: Stripe,
     paymentMethodId: string,
     customerId: string,
   ): Promise<boolean> {
-    let owner: Ownership;
+    let method: Stripe.PaymentMethod;
 
     try {
-      owner = ownership(await stripe.paymentMethods.retrieve(paymentMethodId));
+      method = await stripe.paymentMethods.retrieve(paymentMethodId);
     } catch (error) {
       if (isMissing(error)) return false;
       throw error;
     }
-    if (owner.kind === "malformed") throw new Error(UNREADABLE_CUSTOMER);
+    if (method.id !== paymentMethodId)
+      throw new Error("Stripe returned a different payment method");
+    const owner = ownership(method);
 
-    return owner.kind === "owned" && owner.id === customerId;
+    if (owner.kind === "malformed") throw new Error(UNREADABLE_CUSTOMER);
+    if (owner.kind === "owned" && owner.id !== customerId)
+      throw new Error("Stripe returned the payment method owned by another customer");
+
+    return owner.kind === "owned";
   }
 
   /**
