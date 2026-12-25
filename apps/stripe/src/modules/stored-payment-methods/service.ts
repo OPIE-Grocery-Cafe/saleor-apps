@@ -416,8 +416,9 @@ export class StoredPaymentMethodsService {
 
   /**
    * Answers whether the payment method is still attached to the customer, reading it from Stripe.
-   * A payment method Stripe no longer has is not attached; one returned without a readable
-   * customer, or an answer naming another payment method, throws.
+   * Only a detached payment method, or one Stripe no longer has, is not attached. One returned
+   * without a readable customer, owned by another customer (Stripe never attaches a detached
+   * card again), or an answer naming another payment method, throws.
    */
   private async isAttachedTo(
     stripe: Stripe,
@@ -437,8 +438,10 @@ export class StoredPaymentMethodsService {
     const owner = ownership(method);
 
     if (owner.kind === "malformed") throw new Error(UNREADABLE_CUSTOMER);
+    if (owner.kind === "owned" && owner.id !== customerId)
+      throw new Error("Stripe returned the payment method owned by another customer");
 
-    return owner.kind === "owned" && owner.id === customerId;
+    return owner.kind === "owned";
   }
 
   /**

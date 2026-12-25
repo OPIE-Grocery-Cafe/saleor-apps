@@ -1092,6 +1092,41 @@ describe("StoredPaymentMethodsService", () => {
       );
     });
 
+    const replies = {
+      "a refused detach": () => stripe.paymentMethods.detach.mockRejectedValueOnce(notAttached()),
+      "a detach answer naming another card": () =>
+        stripe.paymentMethods.detach.mockResolvedValueOnce({ id: "pm_B", customer: null }),
+      "a detach answer still owned": () =>
+        stripe.paymentMethods.detach.mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" }),
+    };
+    const foreignOwners = {
+      "an ID": "cus_other",
+      "an expanded customer": { id: "cus_other", object: "customer" },
+    };
+
+    it.each(
+      Object.keys(replies).flatMap((reply) =>
+        Object.keys(foreignOwners).map((owner) => [reply, owner] as const),
+      ),
+    )(
+      "throws when the reread after %s shows the card owned by another customer as %s",
+      async (reply, owner) => {
+        stripe.paymentMethods.retrieve
+          .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
+          .mockResolvedValueOnce({
+            id: "pm_123",
+            customer: foreignOwners[owner as keyof typeof foreignOwners],
+          });
+        replies[reply as keyof typeof replies]();
+        const service = new StoredPaymentMethodsService(mockedAppConfigRepo, customerRepo);
+
+        await expect(service.remove({ ...context, paymentMethodId: "pm_123" })).rejects.toThrow(
+          "Stripe returned the payment method owned by another customer",
+        );
+        expect(stripe.paymentMethods.retrieve).toHaveBeenCalledTimes(2);
+      },
+    );
+
     it("throws when the reread after a refused detach answers another payment method", async () => {
       stripe.paymentMethods.retrieve
         .mockResolvedValueOnce({ id: "pm_123", customer: "cus_123" })
