@@ -1094,6 +1094,9 @@ describe("StoredPaymentMethodsService", () => {
 
     const replies = {
       "a refused detach": () => stripe.paymentMethods.detach.mockRejectedValueOnce(notAttached()),
+      "a null detach reply": () => stripe.paymentMethods.detach.mockResolvedValueOnce(null),
+      "a detach reply missing the customer": () =>
+        stripe.paymentMethods.detach.mockResolvedValueOnce({ id: "pm_123" }),
       "a detach answer naming another card": () =>
         stripe.paymentMethods.detach.mockResolvedValueOnce({ id: "pm_B", customer: null }),
       "a detach answer still owned": () =>
