@@ -9,6 +9,7 @@ on:
       - pnpm-lock.yaml
       - turbo.json
       - .nvmrc
+      - .node-version
   push:
     branches: [railway-stripe]
 
