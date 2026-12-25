@@ -8,6 +8,7 @@
     "build": "turbo run build",
     "check-spelling": "cspell '**/*.{jsx,tsx,js,ts,md,mdx}'",
     "check-types": "turbo run check-types",
+    "check:node-version": "node scripts/check-node-version.mjs",
     "check:secret-capture": "node scripts/check-secret-capture.mjs",
     "deploy": "turbo run deploy",
     "dev": "turbo run dev",
@@ -53,7 +54,7 @@
   },
   "packageManager": "pnpm@10.28.1",
   "engines": {
-    "node": ">=20.0.0 <21.0.0",
+    "node": ">=24.24.0 <25.0.0",
     "npm": ">=10.0.0 <11.0.0",
     "pnpm": ">=10.0.0 <11.0.0"
   }

@@ -32,6 +32,8 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install
+      - name: Check Node version settings
+        run: pnpm check:node-version
       - name: Check linter
         run: pnpm lint
       - name: Check types

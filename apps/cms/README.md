@@ -25,7 +25,7 @@
 
 #### Requirements
 
-- [node v22](https://nodejs.org)
+- [node v24](https://nodejs.org)
 - [pnpm](https://pnpm.io/)
 - [ngrok](https://ngrok.com/)
 - Saleor Cloud account (free!) or local instance
